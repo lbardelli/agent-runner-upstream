@@ -15,27 +15,21 @@ Install Agent Runner, then run `agent-runner` to open the TUI. First launch open
 | --- | --- | --- |
 | Supported agent CLI | Yes | Install and authenticate at least one of `claude`, `codex`, `copilot`, `cursor`, or `opencode`. |
 | `openspec` | No | Required only for the `openspec:*` built-in workflows. |
-| `agent-validator` | Sometimes | Required for built-in validation workflows when Agent Runner was not installed through Homebrew. |
+| `agent-validator` | Sometimes | Required for built-in validation workflows. |
 
 ## Install
 
-Homebrew is the preferred install path on macOS and Linux:
+Download the latest release and install the helper CLIs, `agent-validator` and `agent-plugin`. This example is for Apple silicon Macs; elsewhere, replace `darwin_arm64` with `darwin_amd64`, `linux_amd64` or `linux_arm64`:
 
 ```bash
-brew tap Codagent-AI/tap
-brew install --cask agent-runner
-```
-
-The Homebrew cask installs Agent Runner and its helper CLIs, including `agent-plugin` and `agent-validator`.
-
-On Linux without Homebrew, download the latest release tarball for your architecture and install the helper CLIs separately:
-
-```bash
-curl -LO https://github.com/Codagent-AI/agent-runner/releases/latest/download/agent-runner_linux_amd64.tar.gz
-tar xzf agent-runner_linux_amd64.tar.gz
+curl -LO https://github.com/lbardelli/agent-runner-upstream/releases/latest/download/agent-runner_darwin_arm64.tar.gz
+tar xzf agent-runner_darwin_arm64.tar.gz
+sudo mkdir -p /usr/local/bin
 sudo mv agent-runner /usr/local/bin/
 npm install -g agent-validator @codagent-ai/agent-plugin
 ```
+
+If you installed Agent Runner from the Codagent Homebrew tap, remove that copy first with `brew uninstall --cask agent-runner`.
 
 For local development and source builds, see [Development Guide](development.md).
 

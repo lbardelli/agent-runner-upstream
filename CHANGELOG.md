@@ -1,5 +1,25 @@
 # agent-runner
 
+## 0.6.0
+
+First release from the community fork. Binaries are on this fork's [releases page](https://github.com/lbardelli/agent-runner-upstream/releases); there is no Homebrew cask.
+
+### Minor Changes
+
+- [Codagent-AI#314](https://github.com/Codagent-AI/agent-runner/pull/314) `core:implement-change` v2.0 keeps the implementor working until a completion check passes, with a fresh tester session judging why it stopped. Some runs of this workflow started with 0.5.0 cannot be resumed and must be restarted.
+- [#7](https://github.com/lbardelli/agent-runner-upstream/pull/7) Quitting the live-run view now stops the active agent step and its child processes, and leaves the run resumable.
+- [#10](https://github.com/lbardelli/agent-runner-upstream/pull/10) Adds `agent-runner close <run-id>`, which closes an interrupted run so that `--resume` refuses it.
+
+### Patch Changes
+
+- [Codagent-AI#317](https://github.com/Codagent-AI/agent-runner/pull/317) Steps that fail before starting, such as on an undefined capture, now record a failure reason in `state.json`, the run list, and `debug --state`.
+- [Codagent-AI#319](https://github.com/Codagent-AI/agent-runner/pull/319) The run view shows a repaired check's failure evidence when its rerun target is blocked or the repair budget runs out, instead of showing the check as pending.
+- [Codagent-AI#323](https://github.com/Codagent-AI/agent-runner/pull/323) Adds a maintainer to the Archon proof-of-concept policy file.
+- [Codagent-AI#326](https://github.com/Codagent-AI/agent-runner/pull/326) Removes the retired Agent Factory routing workflow.
+- [#2](https://github.com/lbardelli/agent-runner-upstream/pull/2) In headless runs, `SIGTERM`, `SIGINT` and `SIGHUP` now stop the running agent and its child processes before the runner exits, and leave the run resumable.
+- [#4](https://github.com/lbardelli/agent-runner-upstream/pull/4) Resuming a run keeps the agent CLI and model each role started with, even if the profile was edited in the meantime.
+- [#8](https://github.com/lbardelli/agent-runner-upstream/pull/8) `core:implement-task` no longer reports a validation pass when committed changes skipped their required gates.
+
 ## 0.5.0
 
 ### Minor Changes

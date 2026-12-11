@@ -6,7 +6,7 @@ set -euo pipefail
 # If on main, creates a release branch and PR.
 # Usage: create-release-pr.sh <new-version> <changelog-section-file>
 
-REPO="${GITHUB_REPOSITORY:-Codagent-AI/agent-runner}"
+REPO="${GITHUB_REPOSITORY:-lbardelli/agent-runner-upstream}"
 VERSION_FILE="VERSION"
 CHANGELOG="CHANGELOG.md"
 

@@ -103,15 +103,15 @@ Format:
 
 ### Major Changes
 
-- [#<number>](https://github.com/Codagent-AI/agent-runner/pull/<number>) <description>
+- [#<number>](https://github.com/lbardelli/agent-runner-upstream/pull/<number>) <description>
 
 ### Minor Changes
 
-- [#<number>](https://github.com/Codagent-AI/agent-runner/pull/<number>) <description>
+- [#<number>](https://github.com/lbardelli/agent-runner-upstream/pull/<number>) <description>
 
 ### Patch Changes
 
-- [#<number>](https://github.com/Codagent-AI/agent-runner/pull/<number>) <description>
+- [#<number>](https://github.com/lbardelli/agent-runner-upstream/pull/<number>) <description>
 ```
 
 ### 7. Write the changelog section to a temp file

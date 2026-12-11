@@ -5,7 +5,7 @@ set -euo pipefail
 # Output: JSON with current_version, new_version, and PRs grouped by bump type.
 # Works from any branch: includes merged-to-main PRs and the current branch PR.
 
-REPO="${GITHUB_REPOSITORY:-Codagent-AI/agent-runner}"
+REPO="${GITHUB_REPOSITORY:-lbardelli/agent-runner-upstream}"
 VERSION_FILE="VERSION"
 
 CURRENT_BRANCH=$(git branch --show-current)

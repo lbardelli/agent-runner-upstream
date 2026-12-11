@@ -10,31 +10,19 @@ https://github.com/user-attachments/assets/e40c22f5-87dc-4158-9cc0-6bf9f6ede0ba
 
 ## Quick start
 
-**macOS and Linux (Homebrew)**
+Download the [latest release](https://github.com/lbardelli/agent-runner-upstream/releases) and install the helper CLIs. This example is for Apple silicon Macs; elsewhere, replace `darwin_arm64` with `darwin_amd64`, `linux_amd64` or `linux_arm64`:
 
 ```bash
-brew tap Codagent-AI/tap
-brew install --cask agent-runner
-agent-runner
-```
-
-First launch opens the guided setup and tutorial. The Homebrew install also installs Agent Runner's helper CLIs, including `agent-plugin` and `agent-validator`.
-
-**Linux tarball fallback**
-
-If you are not using Homebrew, download the latest Linux tarball for your architecture from [releases](https://github.com/Codagent-AI/agent-runner/releases):
-
-```bash
-curl -LO https://github.com/Codagent-AI/agent-runner/releases/latest/download/agent-runner_linux_amd64.tar.gz
-tar xzf agent-runner_linux_amd64.tar.gz
+curl -LO https://github.com/lbardelli/agent-runner-upstream/releases/latest/download/agent-runner_darwin_arm64.tar.gz
+tar xzf agent-runner_darwin_arm64.tar.gz
+sudo mkdir -p /usr/local/bin
 sudo mv agent-runner /usr/local/bin/
-```
-
-Tarball installs do not install helper CLIs. Install them separately before onboarding:
-
-```bash
 npm install -g agent-validator @codagent-ai/agent-plugin
 ```
+
+If you installed Agent Runner from the Codagent Homebrew tap, remove that copy first with `brew uninstall --cask agent-runner`.
+
+Then run `agent-runner`. First launch opens the guided setup and tutorial.
 
 ## Why
 
@@ -71,7 +59,7 @@ That means workflows can use subscription-backed CLIs and local filesystem/git c
 
 ## Documentation
 
-The Markdown docs in [`docs/`](docs/) are the source of truth for the documentation site.
+The docs are the Markdown files in [`docs/`](docs/).
 
 - [Introduction](docs/introduction.md)
 - [Quickstart](docs/quickstart.md)

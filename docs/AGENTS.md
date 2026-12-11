@@ -2,12 +2,12 @@
 title: Documentation Authoring Guide
 group: Development
 order: 99
-description: Format and structure for docs that sync to codagent.dev.
+description: Format and structure for the Markdown docs.
 ---
 
 # Documentation Authoring Guide
 
-These instructions apply to Markdown files in this `docs/` directory. The docs sync workflow copies these files into the codagent.dev docs site, where the site generator renders them into the product documentation.
+These instructions apply to Markdown files in this `docs/` directory.
 
 ## File Structure
 
