@@ -1,5 +1,12 @@
 # agent-runner
 
+## 0.6.1
+
+### Patch Changes
+
+- [#12](https://github.com/lbardelli/agent-runner-upstream/pull/12) Release archives are named `agent-runner_<os>_<arch>.tar.gz`, as the install docs expect.
+- [#13](https://github.com/lbardelli/agent-runner-upstream/pull/13) The run view shows nested steps and dialogs for workflows in a linked workflow directory, instead of refusing them as outside the trusted root.
+
 ## 0.6.0
 
 First release from the community fork. Binaries are on this fork's [releases page](https://github.com/lbardelli/agent-runner-upstream/releases); there is no Homebrew cask.
