@@ -52,15 +52,18 @@ type Options struct {
 	AgentOverride          *model.AgentOverride
 	// ProjectRoot and WorkingDir may be supplied by embedding callers. When
 	// empty, PrepareRun discovers and canonicalizes them once for the run.
-	ProjectRoot       string
-	WorkingDir        string
-	SessionDir        string // Override session directory (for testing); computed automatically if empty.
-	Resume            bool
-	BeforeResumeLock  func() // test seam after initial state read, before the lock
-	ResumeSnapshot    []byte
-	Engine            engine.Engine
-	ProfileStore      *config.Config
-	ProfileOverride   config.ProfileOverride
+	ProjectRoot      string
+	WorkingDir       string
+	SessionDir       string // Override session directory (for testing); computed automatically if empty.
+	Resume           bool
+	BeforeResumeLock func() // test seam after initial state read, before the lock
+	ResumeSnapshot   []byte
+	Engine           engine.Engine
+	ProfileStore     *config.Config
+	ProfileOverride  config.ProfileOverride
+	// ProfileAgents pins each listed role's provider and model on resume.
+	// Nil keeps the profile store's own values.
+	ProfileAgents     map[string]model.AgentProfilePin
 	SessionIDs        map[string]string
 	SessionProfiles   map[string]string
 	CapturedVariables map[string]model.CapturedValue
@@ -331,6 +334,9 @@ func initRunState(workflow *model.Workflow, params map[string]string, opts *Opti
 		}
 		opts.ProfileStore = cfg
 	}
+	if len(opts.ProfileAgents) > 0 {
+		opts.ProfileStore = opts.ProfileStore.WithPinnedAgents(configPins(opts.ProfileAgents))
+	}
 
 	if opts.Engine != nil {
 		if err := opts.Engine.ValidateWorkflow(workflow, params, opts.WorkflowFile); err != nil {
@@ -365,6 +371,10 @@ func initRunState(workflow *model.Workflow, params map[string]string, opts *Opti
 		// Genuine I/O error inspecting or writing the lock — refuse rather
 		// than risk a second runner racing the same state file.
 		if opts.Resume && errors.Is(lockErr, fs.ErrNotExist) {
+			// A tool closing the run may hold the lock longer than Acquire waits.
+			if err := refuseClosedRun(sessionDir); err != nil {
+				return nil, err
+			}
 			return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 		}
 		return nil, fmt.Errorf("acquire run lock in %s: %w", sessionDir, lockErr)
@@ -388,6 +398,12 @@ func initRunState(workflow *model.Workflow, params map[string]string, opts *Opti
 		if resumeAlreadyCompleted(statePath, &state) {
 			cleanupSession(nil)
 			return nil, ErrAlreadyCompleted
+		}
+		// Re-check under the lock: the run may have been closed while this
+		// resume was waiting for it.
+		if err := RefuseClosedResume(statePath); err != nil {
+			cleanupSession(nil)
+			return nil, err
 		}
 		if len(opts.ResumeSnapshot) != 0 {
 			current, err := json.Marshal(state)
@@ -1067,6 +1083,7 @@ func initialRunState(workflow *model.Workflow, rs *runState, opts *Options) *mod
 		AgentOverride:          rs.ctx.AgentOverride,
 		ExternalUser:           rs.ctx.ExternalUser,
 		ProfileSet:             resolvedProfileSet(rs.ctx),
+		ProfileAgents:          resolvedProfileAgents(rs.ctx),
 	}
 	if stepID == "" {
 		return state
@@ -1202,6 +1219,7 @@ func writeStepState(step *model.Step, ctx *model.ExecutionContext, workflow *mod
 		AgentOverride:          ctx.AgentOverride,
 		ExternalUser:           ctx.ExternalUser,
 		ProfileSet:             resolvedProfileSet(ctx),
+		ProfileAgents:          resolvedProfileAgents(ctx),
 		Crashes:                ctx.Crashes.Records(),
 		CrashObserved:          ctx.Crashes.ObservedUnder(nil),
 	}
@@ -1213,6 +1231,32 @@ func resolvedProfileSet(ctx *model.ExecutionContext) string {
 		return cfg.ResolvedProfile
 	}
 	return ""
+}
+
+// resolvedProfileAgents records the effective provider and model of every
+// agent role in the run's profile set.
+func resolvedProfileAgents(ctx *model.ExecutionContext) map[string]model.AgentProfilePin {
+	cfg, ok := ctx.ProfileStore.(*config.Config)
+	if !ok {
+		return nil
+	}
+	effective := cfg.EffectiveAgents()
+	if len(effective) == 0 {
+		return nil
+	}
+	pins := make(map[string]model.AgentProfilePin, len(effective))
+	for name, agent := range effective {
+		pins[name] = model.AgentProfilePin{CLI: agent.CLI, Model: agent.Model}
+	}
+	return pins
+}
+
+func configPins(pins map[string]model.AgentProfilePin) map[string]config.PinnedAgent {
+	out := make(map[string]config.PinnedAgent, len(pins))
+	for name, pin := range pins {
+		out[name] = config.PinnedAgent{CLI: pin.CLI, Model: pin.Model}
+	}
+	return out
 }
 
 func contextSnapshot(ctx *model.ExecutionContext) map[string]any {

@@ -478,6 +478,8 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "  --external-user-timeout <duration>\n\tTimeout for each reply\n")
 		fmt.Fprintf(os.Stderr, "  --until <step-id>\n\tStop after the named top-level step\n")
 		fmt.Fprintf(os.Stderr, "  -v, -version\n\tPrint version and exit\n")
+		fmt.Fprintf(os.Stderr, "\nCommands:\n")
+		fmt.Fprintf(os.Stderr, "  close <run-id>\n\tClose an interrupted run so that --resume refuses it\n")
 	}
 
 	// --profile is extracted from the full argv before flag parsing so a single
@@ -729,6 +731,9 @@ func dispatchRunCommand(args []string, opts *commandFlags) int {
 	if len(args) > 0 && args[0] == "metrics" {
 		return handleMetricsCommand(args[1:])
 	}
+	if len(args) > 0 && args[0] == "close" {
+		return handleCloseCommand(args[1:])
+	}
 	if isRunCommandHelp(args) {
 		printRunUsage(os.Stderr)
 		return 0
@@ -936,6 +941,10 @@ func handleResumeOptions(sessionID, until string, liveOpts liveTUIOptions, profi
 	}
 	state, err := stateio.ReadState(stateFilePath)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "agent-runner: %v\n", err)
+		return 1
+	}
+	if err := runner.RefuseClosedResume(stateFilePath); err != nil {
 		fmt.Fprintf(os.Stderr, "agent-runner: %v\n", err)
 		return 1
 	}
@@ -1294,11 +1303,14 @@ func runLiveTUIWithResult(h *runner.RunHandle, opts liveTUIOptions) liveTUIResul
 		fmt.Fprintf(os.Stderr, "agent-runner: %v\n", err)
 		return liveTUIResult{exitCode: 1, sessionDir: h.SessionDir}
 	}
+	if rv.ExitRequested() {
+		stopLiveRunForQuit(coord, liveRunQuitCleanupTimeout, os.Stderr)
+	}
 
 	// If the user did not request a resume, map the runner result to an exit
-	// code. If the user confirmed quit while the workflow was still running,
-	// resultCh has no value yet — keep the documented orphan-on-quit behavior
-	// and return 0 without blocking on the lingering goroutine.
+	// code. If the user quit while the workflow was still running, resultCh
+	// has no value yet: StopForQuit has stopped any active agent step and holds
+	// the runner goroutine, so return 0 without blocking on it.
 	if result, ok := terminalLiveTUIResult(rv, resultCh, h.ProjectDir, h.SessionDir, opts); ok {
 		return result
 	}
@@ -1332,6 +1344,30 @@ func runLiveTUIWithResult(h *runner.RunHandle, opts liveTUIOptions) liveTUIResul
 		}
 	}
 	return liveTUIResult{sessionDir: h.SessionDir}
+}
+
+// liveRunQuitCleanupTimeout bounds how long a live-run quit waits for a
+// canceled agent step's process group to shut down. Supervision escalates to
+// SIGKILL after its termination grace, well inside this bound.
+const liveRunQuitCleanupTimeout = 10 * time.Second
+
+type liveRunQuitStopper interface {
+	StopForQuit(timeout time.Duration) liverun.QuitResult
+}
+
+// stopLiveRunForQuit stops the run after the user quit the live-run TUI:
+// active supervised agent steps are canceled and their process groups
+// cleaned up, and no later step starts. Shell and script subprocesses are
+// left running, as the live-run-view spec describes.
+func stopLiveRunForQuit(coord liveRunQuitStopper, timeout time.Duration, stderr io.Writer) {
+	result := coord.StopForQuit(timeout)
+	switch {
+	case result.Canceled == 0:
+	case result.TimedOut:
+		_, _ = fmt.Fprintf(stderr, "agent-runner: the active agent step did not shut down within %s and may still be running.\n", timeout)
+	default:
+		_, _ = fmt.Fprintln(stderr, "agent-runner: stopped the active agent step. Resume with agent-runner --resume.")
+	}
 }
 
 func terminalLiveTUIResult(rv *runview.Model, resultCh <-chan runner.WorkflowResult, projectDir, sessionDir string, opts liveTUIOptions) (liveTUIResult, bool) {
@@ -2822,6 +2858,9 @@ func findLatestIncompleteOnboardingRunState(ref string) (statePath string, ok bo
 			continue
 		}
 		if state.WorkflowFile != ref || state.Completed {
+			continue
+		}
+		if closed, err := runlock.IsClosed(filepath.Dir(statePath)); err != nil || closed {
 			continue
 		}
 		stateChanged := false

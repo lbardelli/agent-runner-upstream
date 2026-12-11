@@ -13,6 +13,7 @@ import (
 	"github.com/codagent/agent-runner/internal/engine"
 	"github.com/codagent/agent-runner/internal/loader"
 	"github.com/codagent/agent-runner/internal/model"
+	"github.com/codagent/agent-runner/internal/runlock"
 	"github.com/codagent/agent-runner/internal/stateio"
 	"github.com/codagent/agent-runner/internal/workflowcatalog"
 	builtinworkflows "github.com/codagent/agent-runner/workflows"
@@ -27,6 +28,53 @@ var ErrSessionNotFound = errors.New("session not found")
 
 var ErrResumeStateChanged = errors.New("run state changed during resume; retry")
 
+// ErrRunClosed is returned by PrepareResume and ResumeWorkflow when the run
+// directory carries the closed marker (see runlock.ClosedMarkerName).
+var ErrRunClosed = errors.New("run is closed and cannot be resumed")
+
+// refuseClosedRun returns ErrRunClosed, naming the run, when sessionDir has
+// been closed.
+func refuseClosedRun(sessionDir string) error {
+	closed, err := runlock.IsClosed(sessionDir)
+	if err != nil {
+		return err
+	}
+	if closed {
+		return fmt.Errorf("%w: %s", ErrRunClosed, filepath.Base(sessionDir))
+	}
+	return nil
+}
+
+// RefuseClosedResume returns ErrRunClosed, naming the run, when the run is
+// closed and a resume would still execute a step. A closed run that already
+// finished stays inspectable, as an open one does: its state or audit log
+// says it completed, or its last recorded step completed. A workflow that
+// cannot be resolved counts as steps left, so the closed run is refused.
+func RefuseClosedResume(stateFilePath string) error {
+	closedErr := refuseClosedRun(filepath.Dir(stateFilePath))
+	if !errors.Is(closedErr, ErrRunClosed) {
+		return closedErr
+	}
+	state, err := stateio.ReadState(stateFilePath)
+	if err == nil && (resumeAlreadyCompleted(stateFilePath, &state) || recordedStepsDone(&state)) {
+		return nil
+	}
+	return closedErr
+}
+
+// recordedStepsDone reports whether a resume would find no step left, as
+// PrepareResume resolves it.
+func recordedStepsDone(state *model.RunState) bool {
+	workflow, err := loadRecordedWorkflow(state.WorkflowFile)
+	if err != nil {
+		return false
+	}
+	resumeState := restoreResumeContext(state)
+	reopenLegacyTerminalRepairFrame(state, resumeState.repairFrame)
+	resolved, err := model.ResolveResumeStep(workflow.Steps, resumeState.fromStep, resumeState.completed, resumeState.repairFrame)
+	return err == nil && resolved.AllDone
+}
+
 // PrepareResume loads the workflow state from stateFilePath, resolves the
 // resume step, and calls PrepareRun to initialize the session. Returns a
 // RunHandle that callers can pass to ExecuteFromHandle.
@@ -39,12 +87,16 @@ func PrepareResume(stateFilePath string, opts *Options) (*RunHandle, error) {
 	if resumeAlreadyCompleted(stateFilePath, &state) {
 		return nil, completedResumeError(&state, opts.Until)
 	}
+	if err := RefuseClosedResume(stateFilePath); err != nil {
+		return nil, err
+	}
 	snapshot, err := json.Marshal(state)
 	if err != nil {
 		return nil, err
 	}
 
 	profileOverride := resumeProfileOverride(opts.ProfileOverride, state.ProfileSet)
+	profileAgents := resumeProfileAgents(opts.ProfileOverride, state.ProfileAgents)
 
 	workflow, err := loadRecordedWorkflow(state.WorkflowFile)
 	if err != nil {
@@ -128,6 +180,7 @@ func PrepareResume(stateFilePath string, opts *Options) (*RunHandle, error) {
 		UIStepHandler:          opts.UIStepHandler,
 		ProfileStore:           opts.ProfileStore,
 		ProfileOverride:        profileOverride,
+		ProfileAgents:          profileAgents,
 	}
 
 	return PrepareRun(&workflow, state.Params, resumeOpts)
@@ -155,6 +208,16 @@ func resumeProfileOverride(override config.ProfileOverride, recorded string) con
 		return config.ProfileOverride{Name: recorded, Origin: config.OriginState}
 	}
 	return override
+}
+
+// resumeProfileAgents returns the recorded provider and model pins to apply on
+// resume. An explicit profile override (anything but the state file's own
+// profile set) re-resolves agents from current configuration instead.
+func resumeProfileAgents(override config.ProfileOverride, recorded map[string]model.AgentProfilePin) map[string]model.AgentProfilePin {
+	if override.Name != "" && override.Origin != config.OriginState {
+		return nil
+	}
+	return recorded
 }
 
 type restoredResumeContext struct {

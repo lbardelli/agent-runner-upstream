@@ -374,6 +374,7 @@ func (r *tuiProcessRunner) compositeWriterFor(scope outputScope, stream, ext str
 // persisting raw bytes to output files. Behaves identically to realProcessRunner
 // from the caller's perspective; ProcessResult is always populated.
 func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir string) (iexec.ProcessResult, error) {
+	r.coord.holdIfQuitting()
 	c := exec.Command("sh", "-c", cmd) // #nosec G204
 	c.Stdin = os.Stdin
 	if workdir != "" {
@@ -417,16 +418,40 @@ func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir stri
 // RunAgent runs an agent CLI process, streaming output to the TUI and persisting
 // raw bytes to output files. Interactive steps bypass this path entirely and
 // hand the user's terminal directly to the agent CLI.
-func (r *tuiProcessRunner) RunAgent(options *iexec.AgentProcessOptions) (_ iexec.ProcessResult, runErr error) {
+//
+// Supervised invocations (own process group) are registered with the
+// coordinator so a live-run quit can cancel them; see StopForQuit.
+func (r *tuiProcessRunner) RunAgent(options *iexec.AgentProcessOptions) (iexec.ProcessResult, error) {
+	r.coord.holdIfQuitting()
 	ctx := options.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if !options.Supervision.ProcessGroup {
+		return r.runAgentCommand(ctx, options, nil)
+	}
+	ctx, agent := r.coord.beginAgent(ctx)
+	defer agent.cancel(nil) // release the registration context
+	return r.runAgentCommand(ctx, options, func(supervisor *iexec.AgentGroupSupervisor) error {
+		// Reap before unregistering, so a quit that arrives meanwhile waits
+		// for the group instead of exiting in the middle of its cleanup.
+		err := supervisor.ReapCanceled(ctx)
+		r.coord.endAgent(agent, func() bool {
+			// The quit may not have canceled this invocation yet, and reaping
+			// leaves the group of an uncanceled invocation alone.
+			agent.cancel(ErrQuitRequested)
+			return supervisor.ReapCanceled(ctx) == nil
+		})
+		return err
+	})
+}
+
+// runAgentCommand starts and waits for one agent process. afterWait, when
+// set, runs once the process has been waited on (or failed to start), before
+// the result is built; its error is joined to the returned one.
+func (r *tuiProcessRunner) runAgentCommand(ctx context.Context, options *iexec.AgentProcessOptions, afterWait func(*iexec.AgentGroupSupervisor) error) (_ iexec.ProcessResult, runErr error) {
 	c := exec.CommandContext(ctx, options.Args[0], options.Args[1:]...) // #nosec G204
 	supervisor := iexec.ConfigureAgentCommand(c, options.Supervision)
-	defer func() {
-		runErr = errors.Join(runErr, supervisor.ReapCanceled(ctx))
-	}()
 	c.Env = iexec.BuildAgentEnvironment(os.Environ(), options.DropEnv, options.Env)
 	if options.Workdir != "" {
 		c.Dir = filepath.Clean(options.Workdir) // #nosec G304
@@ -446,6 +471,9 @@ func (r *tuiProcessRunner) RunAgent(options *iexec.AgentProcessOptions) (_ iexec
 	c.Stderr = stderrW
 
 	if err := c.Start(); err != nil {
+		if afterWait != nil {
+			err = errors.Join(err, afterWait(supervisor))
+		}
 		return iexec.ProcessResult{}, err
 	}
 	options.NotifyStarted()
@@ -454,6 +482,10 @@ func (r *tuiProcessRunner) RunAgent(options *iexec.AgentProcessOptions) (_ iexec
 		if c.Cancel != nil {
 			_ = c.Cancel()
 		}
+	}
+	if afterWait != nil {
+		reapErr := afterWait(supervisor)
+		defer func() { runErr = errors.Join(runErr, reapErr) }()
 	}
 	result := iexec.ProcessResult{Started: true, ExitCode: -1, Stdout: stdoutBuf.String(), Stderr: stderrBuf.String()}
 	exitCode := 0
@@ -494,6 +526,7 @@ func (r *tuiProcessRunner) RunScriptWithEnv(path string, stdin []byte, captureSt
 }
 
 func (r *tuiProcessRunner) runScript(path string, stdin []byte, captureStdout bool, workdir string, environment []string) (iexec.ProcessResult, error) {
+	r.coord.holdIfQuitting()
 	defer func() {
 		r.mu.Lock()
 		r.cancelDelayedStepLocked()

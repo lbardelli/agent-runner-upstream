@@ -267,3 +267,30 @@ func TestCancelLeavesSIGKILLToReaping(t *testing.T) {
 		t.Fatalf("cancellation sent SIGKILL %d times, want 0", got)
 	}
 }
+
+func TestReapCanceledHonorsTerminationGrace(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	workdir := t.TempDir()
+	command := stdexec.CommandContext(ctx, "sh", "-c",
+		`sh -c 'trap "sleep 0.2; touch child.done; exit 0" TERM; echo $$ > child.pid; while :; do sleep 0.05; done' & wait`)
+	command.Dir = workdir
+	supervisor := ConfigureAgentCommand(command, AgentProcessSupervision{ProcessGroup: true, TerminationGrace: 2 * time.Second})
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL) }()
+	waitForChildPID(t, filepath.Join(workdir, "child.pid"))
+
+	// The agent CLI exits promptly on SIGTERM while its descendant is still
+	// running its shutdown handler.
+	cancel()
+	_ = command.Wait()
+
+	if err := supervisor.ReapCanceled(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, "child.done")); err != nil {
+		t.Fatalf("descendant was killed before its termination grace expired: %v", err)
+	}
+}
