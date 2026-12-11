@@ -1190,30 +1190,39 @@ func (t *Tree) resolveSubWorkflowPath(n *StepNode) (string, error) {
 	if builtinworkflows.IsRef(absPath) {
 		return absPath, nil
 	}
-	// Enforce trusted root: the resolved path must not escape the parent of the
-	// top-level workflow's containing directory (i.e. the workflows/ root or
-	// the repo root for top-level workflows). This prevents a malicious workflow
-	// from forcing reads of arbitrary files outside the project tree. We
-	// compare real (symlink-resolved) paths so a symlink inside the trusted
-	// root cannot be used to point outside of it.
+	// Enforce trusted roots: the resolved path must stay inside the parent of
+	// the top-level workflow's containing directory (i.e. the workflows/ root or
+	// the repo root for top-level workflows), or inside that directory's real
+	// location, since a workflows/ root may link a namespace to a checkout
+	// elsewhere. This prevents a malicious workflow from forcing reads of
+	// arbitrary files outside the project tree. We compare real
+	// (symlink-resolved) paths so a symlink inside a trusted root cannot be used
+	// to point outside of it.
 	if t.WorkflowPath != "" {
-		trustedRoot := filepath.Dir(filepath.Dir(filepath.Clean(t.WorkflowPath)))
-		realTrusted, err := filepath.EvalSymlinks(trustedRoot)
-		if err != nil {
-			realTrusted = trustedRoot
-		}
-		realAbs, err := filepath.EvalSymlinks(absPath)
-		if err != nil {
-			// File may not exist yet; fall back to lexical comparison on the
-			// cleaned absolute path.
-			realAbs = absPath
-		}
-		rel, err := filepath.Rel(realTrusted, realAbs)
-		if err != nil || strings.HasPrefix(rel, "..") {
+		workflowDir := filepath.Dir(filepath.Clean(t.WorkflowPath))
+		trustedRoot := filepath.Dir(workflowDir)
+		// A file that may not exist yet falls back to lexical comparison.
+		realAbs := realPathOrSelf(absPath)
+		if !pathWithin(realPathOrSelf(trustedRoot), realAbs) && !pathWithin(realPathOrSelf(workflowDir), realAbs) {
 			return "", fmt.Errorf("sub-workflow path %q resolves outside trusted root %q", n.StaticWorkflow, trustedRoot)
 		}
 	}
 	return absPath, nil
+}
+
+// realPathOrSelf resolves symlinks in path, or returns it unchanged when it
+// cannot be resolved.
+func realPathOrSelf(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
+}
+
+// pathWithin reports whether path is root or lies beneath it.
+func pathWithin(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // parentWorkflowPath walks up the tree to find the nearest ancestor whose
