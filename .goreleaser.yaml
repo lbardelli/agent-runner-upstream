@@ -1,5 +1,8 @@
 version: 2
 
+# The default is the repository name, but the install docs use this one.
+project_name: agent-runner
+
 builds:
   - main: ./cmd/agent-runner
     binary: agent-runner
