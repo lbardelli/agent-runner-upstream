@@ -32,7 +32,7 @@ That reset clears onboarding settings, project `.validator/` state, and saved on
 
 - Git
 - At least one installed and authenticated agent CLI: `claude`, `codex`, `copilot`, `cursor`, or `opencode`
-- `agent-plugin` available when installing helper CLIs outside Homebrew
+- Node.js with `npm`, to install the helper CLIs `agent-validator` and `agent-plugin`
 
 Agent Runner workflows operate on real projects. The onboarding workflow refuses to run its guided implementation phase in an empty directory or a directory that is not inside a Git repository.
 
@@ -44,29 +44,23 @@ If the directory is empty or is not a Git repository yet, initialize the reposit
 
 ## Install Agent Runner
 
-Homebrew is the preferred install path on macOS and Linux:
+Download the latest release and install the helper CLIs, `agent-validator` and `agent-plugin`. This example is for Apple silicon Macs; elsewhere, replace `darwin_arm64` with `darwin_amd64`, `linux_amd64` or `linux_arm64`:
 
 ```bash
-brew tap Codagent-AI/tap
-brew install --cask agent-runner
-```
-
-The Homebrew cask installs Agent Runner and its helper CLIs, including `agent-plugin` and `agent-validator`.
-
-On Linux without Homebrew, download the latest release tarball for your architecture and install helper CLIs separately:
-
-```bash
-curl -LO https://github.com/Codagent-AI/agent-runner/releases/latest/download/agent-runner_linux_amd64.tar.gz
-tar xzf agent-runner_linux_amd64.tar.gz
+curl -LO https://github.com/lbardelli/agent-runner-upstream/releases/latest/download/agent-runner_darwin_arm64.tar.gz
+tar xzf agent-runner_darwin_arm64.tar.gz
+sudo mkdir -p /usr/local/bin
 sudo mv agent-runner /usr/local/bin/
 npm install -g agent-validator @codagent-ai/agent-plugin
 ```
+
+If you installed Agent Runner from the Codagent Homebrew tap, remove that copy first with `brew uninstall --cask agent-runner`.
 
 ## Set Up Agent Validator
 
 Agent Validator is used by Agent Runner's built-in validation loops. Set it up before relying on Agent Runner for implementation work.
 
-If you installed Agent Runner with Homebrew, the `agent-validator` CLI is already installed. If you used the Linux tarball path above, install it separately with the helper CLIs.
+The install command above includes the `agent-validator` CLI.
 
 Follow the Agent Validator [Setup guide](https://github.com/Codagent-AI/agent-validator/blob/main/docs/setup.md), or run the core setup commands:
 
