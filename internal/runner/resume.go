@@ -130,15 +130,9 @@ func PrepareResume(stateFilePath string, opts *Options) (*RunHandle, error) {
 		previousStep = state.CurrentStep.Nested.PreviousStep
 	}
 
-	// Create engine if configured
-	var eng engine.Engine
-	if workflow.Engine != nil {
-		engConfig := map[string]any{"type": workflow.Engine.Type}
-		maps.Copy(engConfig, workflow.Engine.Extras)
-		eng, err = engine.Create(engConfig)
-		if err != nil {
-			return nil, fmt.Errorf("create engine: %w", err)
-		}
+	eng, err := createWorkflowEngine(&workflow)
+	if err != nil {
+		return nil, err
 	}
 
 	intakeHandoffDelivered := state.IntakeHandoffDelivered
@@ -184,6 +178,21 @@ func PrepareResume(stateFilePath string, opts *Options) (*RunHandle, error) {
 	}
 
 	return PrepareRun(&workflow, state.Params, resumeOpts)
+}
+
+// createWorkflowEngine returns the workflow's configured engine, or nil when
+// it has none.
+func createWorkflowEngine(workflow *model.Workflow) (engine.Engine, error) {
+	if workflow.Engine == nil {
+		return nil, nil
+	}
+	engConfig := map[string]any{"type": workflow.Engine.Type}
+	maps.Copy(engConfig, workflow.Engine.Extras)
+	eng, err := engine.Create(engConfig)
+	if err != nil {
+		return nil, fmt.Errorf("create engine: %w", err)
+	}
+	return eng, nil
 }
 
 func nestedStateHasAgentSession(state *model.NestedStepState) bool {
