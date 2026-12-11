@@ -3,89 +3,116 @@
 package exec
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	stdexec "os/exec"
+	"sync"
 	"syscall"
 	"time"
 )
 
+// AgentGroupSupervisor owns the termination of one invocation's process group,
+// so cancellation and reaping share a single SIGTERM and grace deadline.
+type AgentGroupSupervisor struct {
+	command *stdexec.Cmd
+	grace   time.Duration
+
+	mu           sync.Mutex
+	termDeadline time.Time // zero until the group has been sent SIGTERM
+}
+
 // ConfigureAgentCommand gives one invocation its own process group and makes
-// context cancellation signal that group instead of only the direct child.
-func ConfigureAgentCommand(command *stdexec.Cmd, supervision AgentProcessSupervision) {
+// context cancellation signal that group instead of only the direct child. The
+// returned supervisor is nil when process-group supervision is off.
+func ConfigureAgentCommand(command *stdexec.Cmd, supervision AgentProcessSupervision) *AgentGroupSupervisor {
 	if command == nil || !supervision.ProcessGroup {
-		return
+		return nil
 	}
 	if command.SysProcAttr == nil {
 		command.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	command.SysProcAttr.Setpgid = true
-	grace := effectiveTerminationGrace(supervision.TerminationGrace)
-	command.WaitDelay = grace
-	command.Cancel = func() error {
-		if command.Process == nil {
-			return os.ErrProcessDone
-		}
-		processGroupID := command.Process.Pid
-		err := syscall.Kill(-processGroupID, syscall.SIGTERM)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		if err == nil {
-			time.AfterFunc(grace, func() {
-				_ = syscall.Kill(-processGroupID, syscall.SIGKILL)
-			})
-		}
-		return err
-	}
+	supervisor := &AgentGroupSupervisor{command: command, grace: terminationGrace(supervision)}
+	command.WaitDelay = supervisor.grace
+	command.Cancel = supervisor.cancel
+	return supervisor
 }
 
-// effectiveTerminationGrace applies the default termination grace.
-func effectiveTerminationGrace(grace time.Duration) time.Duration {
-	if grace <= 0 {
-		return 3 * time.Second
+func (s *AgentGroupSupervisor) cancel() error {
+	if s.command.Process == nil {
+		return os.ErrProcessDone
 	}
-	return grace
+	processGroupID := s.command.Process.Pid
+	err := signalProcess(-processGroupID, syscall.SIGTERM)
+	if errors.Is(err, syscall.ESRCH) {
+		return os.ErrProcessDone
+	}
+	if err == nil {
+		s.mu.Lock()
+		s.termDeadline = time.Now().Add(s.grace)
+		s.mu.Unlock()
+	}
+	return err
 }
 
-// KillAgentProcessGroup makes sure no member of a started supervised
-// command's process group survives. It first gives the group up to grace
-// (the supervision's termination grace; zero means the default) to exit on
-// its own, so descendants still running a SIGTERM handler are not cut short,
-// then sends SIGKILL and waits, up to reapWait, until no member remains. It
-// reports whether the group is gone. It is a no-op (reporting true) for
-// commands that were not configured with a process group.
-func KillAgentProcessGroup(command *stdexec.Cmd, grace, reapWait time.Duration) bool {
-	if command == nil || command.Process == nil || command.SysProcAttr == nil || !command.SysProcAttr.Setpgid {
-		return true
+// signalProcess is a test seam: a group that survives SIGKILL cannot be staged.
+var signalProcess = syscall.Kill
+
+// ReapCanceled blocks until a canceled invocation's process group is gone. The
+// direct child can exit while descendants are still running, so it terminates
+// the group unless cancellation already did, waits out the grace period that
+// SIGTERM started, and then forces it. A group that outlives the bounded wait
+// after SIGKILL is reported. Cancellation only sends SIGTERM: escalation lives
+// here alone, because only reaping knows whether the group is gone, and a
+// process-group ID may be reused once it is. Call it after the command has been
+// waited on; it does nothing unless the context was canceled or Cancel sent the
+// group SIGTERM, which can happen with a live context after ErrWaitDelay.
+func (s *AgentGroupSupervisor) ReapCanceled(ctx context.Context) error {
+	if s == nil || s.command.Process == nil {
+		return nil
 	}
-	processGroupID := command.Process.Pid
-	if waitForProcessGroupExit(processGroupID, effectiveTerminationGrace(grace)) {
-		return true
+	processGroupID := s.command.Process.Pid
+	s.mu.Lock()
+	termDeadline := s.termDeadline
+	s.mu.Unlock()
+	if termDeadline.IsZero() {
+		if ctx.Err() == nil {
+			return nil
+		}
+		if errors.Is(signalProcess(-processGroupID, syscall.SIGTERM), syscall.ESRCH) {
+			return nil
+		}
+		termDeadline = time.Now().Add(s.grace)
 	}
-	deadline := time.Now().Add(reapWait)
+	if processGroupGoneBy(processGroupID, termDeadline) {
+		return nil
+	}
+	if errors.Is(signalProcess(-processGroupID, syscall.SIGKILL), syscall.ESRCH) {
+		return nil
+	}
+	if processGroupGoneBy(processGroupID, time.Now().Add(time.Second)) {
+		return nil
+	}
+	return fmt.Errorf("%w: process group %d", ErrAgentGroupSurvived, processGroupID)
+}
+
+func processGroupGoneBy(processGroupID int, deadline time.Time) bool {
 	for {
-		if errors.Is(syscall.Kill(-processGroupID, syscall.SIGKILL), syscall.ESRCH) {
+		if errors.Is(signalProcess(-processGroupID, 0), syscall.ESRCH) {
 			return true
 		}
-		if time.Now().After(deadline) {
+		if !time.Now().Before(deadline) {
 			return false
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 }
 
-// waitForProcessGroupExit polls, up to wait, until no member of the process
-// group remains. It reports whether the group is gone.
-func waitForProcessGroupExit(processGroupID int, wait time.Duration) bool {
-	deadline := time.Now().Add(wait)
-	for {
-		if errors.Is(syscall.Kill(-processGroupID, 0), syscall.ESRCH) {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(10 * time.Millisecond)
+func terminationGrace(supervision AgentProcessSupervision) time.Duration {
+	if supervision.TerminationGrace > 0 {
+		return supervision.TerminationGrace
 	}
+	return 3 * time.Second
 }

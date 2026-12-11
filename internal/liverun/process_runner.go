@@ -427,31 +427,31 @@ func (r *tuiProcessRunner) RunAgent(options *iexec.AgentProcessOptions) (iexec.P
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var afterWait func(*exec.Cmd)
-	var agent *activeAgent
-	if options.Supervision.ProcessGroup {
-		ctx, agent = r.coord.beginAgent(ctx)
-		afterWait = func(c *exec.Cmd) {
-			// On quit, make sure no member of the group outlives it, even one
-			// that ignored SIGTERM and kept the pipes open past WaitDelay.
-			r.coord.endAgent(agent, func() bool {
-				return iexec.KillAgentProcessGroup(c, options.Supervision.TerminationGrace, quitGroupReapWait)
-			})
-		}
+	if !options.Supervision.ProcessGroup {
+		return r.runAgentCommand(ctx, options, nil)
 	}
-	result, err := r.runAgentCommand(ctx, options, afterWait)
-	if agent != nil {
-		agent.cancel(nil) // release the registration context
-	}
-	return result, err
+	ctx, agent := r.coord.beginAgent(ctx)
+	defer agent.cancel(nil) // release the registration context
+	return r.runAgentCommand(ctx, options, func(supervisor *iexec.AgentGroupSupervisor) error {
+		// Reap before unregistering, so a quit that arrives meanwhile waits
+		// for the group instead of exiting in the middle of its cleanup.
+		err := supervisor.ReapCanceled(ctx)
+		r.coord.endAgent(agent, func() bool {
+			// The quit may not have canceled this invocation yet, and reaping
+			// leaves the group of an uncanceled invocation alone.
+			agent.cancel(ErrQuitRequested)
+			return supervisor.ReapCanceled(ctx) == nil
+		})
+		return err
+	})
 }
 
 // runAgentCommand starts and waits for one agent process. afterWait, when
 // set, runs once the process has been waited on (or failed to start), before
-// the result is built.
-func (r *tuiProcessRunner) runAgentCommand(ctx context.Context, options *iexec.AgentProcessOptions, afterWait func(*exec.Cmd)) (iexec.ProcessResult, error) {
+// the result is built; its error is joined to the returned one.
+func (r *tuiProcessRunner) runAgentCommand(ctx context.Context, options *iexec.AgentProcessOptions, afterWait func(*iexec.AgentGroupSupervisor) error) (_ iexec.ProcessResult, runErr error) {
 	c := exec.CommandContext(ctx, options.Args[0], options.Args[1:]...) // #nosec G204
-	iexec.ConfigureAgentCommand(c, options.Supervision)
+	supervisor := iexec.ConfigureAgentCommand(c, options.Supervision)
 	c.Env = iexec.BuildAgentEnvironment(os.Environ(), options.DropEnv, options.Env)
 	if options.Workdir != "" {
 		c.Dir = filepath.Clean(options.Workdir) // #nosec G304
@@ -472,7 +472,7 @@ func (r *tuiProcessRunner) runAgentCommand(ctx context.Context, options *iexec.A
 
 	if err := c.Start(); err != nil {
 		if afterWait != nil {
-			afterWait(c)
+			err = errors.Join(err, afterWait(supervisor))
 		}
 		return iexec.ProcessResult{}, err
 	}
@@ -484,7 +484,8 @@ func (r *tuiProcessRunner) runAgentCommand(ctx context.Context, options *iexec.A
 		}
 	}
 	if afterWait != nil {
-		afterWait(c)
+		reapErr := afterWait(supervisor)
+		defer func() { runErr = errors.Join(runErr, reapErr) }()
 	}
 	result := iexec.ProcessResult{Started: true, ExitCode: -1, Stdout: stdoutBuf.String(), Stderr: stderrBuf.String()}
 	exitCode := 0

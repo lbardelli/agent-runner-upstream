@@ -3,12 +3,19 @@
 package exec
 
 import (
+	"context"
 	stdexec "os/exec"
-	"time"
 )
 
-// ConfigureAgentCommand is a no-op on platforms without Unix process groups.
-func ConfigureAgentCommand(_ *stdexec.Cmd, _ AgentProcessSupervision) {}
+// AgentGroupSupervisor is empty on platforms without Unix process groups.
+type AgentGroupSupervisor struct{}
 
-// KillAgentProcessGroup is a no-op on platforms without Unix process groups.
-func KillAgentProcessGroup(_ *stdexec.Cmd, _, _ time.Duration) bool { return true }
+// ConfigureAgentCommand is a no-op on platforms without Unix process groups.
+func ConfigureAgentCommand(_ *stdexec.Cmd, _ AgentProcessSupervision) *AgentGroupSupervisor {
+	return nil
+}
+
+// ReapCanceled is a no-op on platforms without Unix process groups.
+func (*AgentGroupSupervisor) ReapCanceled(_ context.Context) error {
+	return nil
+}

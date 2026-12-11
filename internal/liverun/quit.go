@@ -10,10 +10,6 @@ import (
 // because the user quit the live-run TUI.
 var ErrQuitRequested = errors.New("live-run quit requested")
 
-// quitGroupReapWait bounds how long a quit-canceled invocation waits for its
-// process group to disappear after the final SIGKILL.
-const quitGroupReapWait = 2 * time.Second
-
 // QuitResult reports what StopForQuit did.
 type QuitResult struct {
 	// Canceled is the number of supervised agent invocations that were
