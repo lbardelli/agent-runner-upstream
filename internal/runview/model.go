@@ -790,11 +790,14 @@ func (m *Model) handleLiveUIKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if !m.liveUI.HandlesKey(msg.String()) {
 		return m.handleKey(msg)
 	}
-	// Enter never operates a control the user cannot see: while the focused
-	// control is offscreen, Enter only scrolls it into view.
-	if msg.String() == "enter" && !m.liveUIFocusInView() {
-		m.scrollLiveUIFocusIntoView()
-		return m, nil
+	// Enter never fires an action whose button the user cannot see: while
+	// that button is offscreen, Enter only scrolls it into view. An Enter
+	// that moves focus goes through, and the new focus is shown below.
+	if action, ok := m.liveUI.EnterAction(); ok && msg.String() == "enter" {
+		if button := actionFormLine(action); !m.liveUILineInView(button) {
+			m.scrollLiveUILineIntoView(button)
+			return m, nil
+		}
 	}
 
 	next, _ := m.liveUI.Update(msg)
@@ -878,8 +881,10 @@ func (m *Model) followLiveUI() {
 
 func (m *Model) handleWindowSize(msg tea.WindowSizeMsg) {
 	// Keep a focused control the user could see on screen; a form still
-	// showing its introduction stays at its top.
-	keepFocusInView := m.liveUIFocusInView()
+	// showing its introduction stays at its top. The first measurement
+	// replaces a fallback layout the user never saw, so it keeps the
+	// opening position.
+	keepFocusInView := m.termWidth > 0 && m.termHeight > 0 && m.liveUIFocusInView()
 	m.termWidth = msg.Width
 	m.termHeight = msg.Height
 	// A resize establishes a new layout measurement rather than preserving an
@@ -1556,17 +1561,19 @@ func (m *Model) liveUIDetailLines(width int) []string {
 	return lines
 }
 
-// liveUIDetail renders the selected detail with the embedded form and returns
-// the first and last screen lines of the form's focused control.
-func (m *Model) liveUIDetail(width int) (lines []string, focusStart, focusEnd int) {
+// liveUIDetail renders the selected detail with the embedded form. It also
+// returns the form's layout and a function giving the first and last screen
+// lines of a form line.
+func (m *Model) liveUIDetail(width int) (lines []string, layout uistep.Layout, span func(formLine int) (start, end int)) {
+	span = func(int) (int, int) { return 0, 0 }
 	if m.liveUI == nil {
-		return nil, 0, 0
+		return nil, layout, span
 	}
 	// The rail consumes three columns, so give the embedded form only the
 	// remaining selected-detail width before the document wraps it.
 	bodyWidth := max(1, width-3)
 	m.liveUI.SetWidth(bodyWidth)
-	view, focusedLine := m.liveUI.Render()
+	view, layout := m.liveUI.Render()
 	doc := m.selectedDetailDocument(width)
 	for i := range doc.sections {
 		if doc.sections[i].label == currentFormLabel {
@@ -1581,45 +1588,62 @@ func (m *Model) liveUIDetail(width int) (lines []string, focusStart, focusEnd in
 		return tuistyle.Sanitize(line) == "▎ "+currentFormLabel
 	})
 	if formLabelLine < 0 {
-		return lines, 0, 0
+		return lines, layout, span
 	}
-	// Map the focused View line to screen lines: every View line above it
-	// may wrap to several screen lines in the pane.
-	viewLines := strings.Split(view, "\n")
-	focused := min(focusedLine, len(viewLines)-1)
-	focusStart = formLabelLine + 1
-	for _, line := range viewLines[:focused] {
-		focusStart += len(wrappedStyledLines(line, bodyWidth))
+	// Map a form line to screen lines: every form line above it may wrap
+	// to several screen lines in the pane.
+	span = func(formLine int) (int, int) {
+		formLines := strings.Split(view, "\n")
+		formLine = min(max(formLine, 0), len(formLines)-1)
+		start := formLabelLine + 1
+		for _, line := range formLines[:formLine] {
+			start += len(wrappedStyledLines(line, bodyWidth))
+		}
+		return start, start + len(wrappedStyledLines(formLines[formLine], bodyWidth)) - 1
 	}
-	focusEnd = focusStart + len(wrappedStyledLines(viewLines[focused], bodyWidth)) - 1
-	return lines, focusStart, focusEnd
+	return lines, layout, span
+}
+
+func focusedFormLine(layout uistep.Layout) int { return layout.FocusedLine }
+
+func actionFormLine(action int) func(uistep.Layout) int {
+	return func(layout uistep.Layout) int { return layout.ActionLines[action] }
 }
 
 // scrollLiveUIFocusIntoView moves the detail viewport by the least amount
 // that shows the form's focused control. It is not a user scroll, so it
 // leaves the workflow's follow state alone.
 func (m *Model) scrollLiveUIFocusIntoView() {
+	m.scrollLiveUILineIntoView(focusedFormLine)
+}
+
+func (m *Model) scrollLiveUILineIntoView(formLine func(uistep.Layout) int) {
 	if !m.liveUIVisible() {
 		return
 	}
-	_, m.detailOffset = m.liveUIFocusOffsets()
+	_, m.detailOffset = m.liveUILineOffsets(formLine)
 }
 
 // liveUIFocusInView reports whether the visible live form shows its focused
 // control.
 func (m *Model) liveUIFocusInView() bool {
+	return m.liveUILineInView(focusedFormLine)
+}
+
+func (m *Model) liveUILineInView(formLine func(uistep.Layout) int) bool {
 	if !m.liveUIVisible() {
 		return false
 	}
-	current, target := m.liveUIFocusOffsets()
+	current, target := m.liveUILineOffsets(formLine)
 	return current == target
 }
 
-// liveUIFocusOffsets returns the detail offset in effect and the nearest
-// offset that shows the form's focused control. A control taller than the
-// viewport is shown from its first line.
-func (m *Model) liveUIFocusOffsets() (current, target int) {
-	lines, start, end := m.liveUIDetail(m.rightPaneWidth())
+// liveUILineOffsets returns the detail offset in effect and the nearest
+// offset that shows the chosen form line. A line taller than the viewport
+// is shown from its first screen line.
+func (m *Model) liveUILineOffsets(formLine func(uistep.Layout) int) (current, target int) {
+	lines, layout, span := m.liveUIDetail(m.rightPaneWidth())
+	start, end := span(formLine(layout))
 	height := m.bodyHeight()
 	current = min(m.detailOffset, max(0, len(lines)-height))
 	switch {

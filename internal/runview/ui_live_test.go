@@ -926,16 +926,127 @@ func TestLiveUIRequestEnterRevealsOffscreenFocusedOption(t *testing.T) {
 	m = updated.(*Model)
 	assertFormAtTop(t, m, "a form resized before its focus was shown")
 
-	// Enter on the focused option would submit this single-input form.
+	// Enter on the option submits this single-input form through Continue,
+	// which is offscreen: the first Enter only shows Continue.
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(*Model)
 	if m.liveUI == nil {
-		t.Fatal("enter on an offscreen focused option should not submit the form")
+		t.Fatal("enter should not submit through an offscreen Continue")
 	}
-	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "▶ claude") {
-		t.Fatalf("enter should bring the focused option on screen, got:\n%s", view)
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("enter should bring Continue on screen, got:\n%s", view)
 	}
 }
+
+func TestLiveUIRequestSinglePickerEnterChecksContinueNotOption(t *testing.T) {
+	reply := make(chan model.UIStepResult, 1)
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "pick-cli",
+		Title:  "Pick CLI",
+		Body:   "A long explanation that fills the pane.",
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "CLI",
+			Options: append([]string{"claude"}, fillerOptions(30)...),
+		}},
+		Actions: []model.UIAction{{Label: "Continue", Outcome: "continue"}},
+	})
+	m.liveUIReply = reply
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(*Model)
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "▶ claude") || strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("precondition: the focused option is on screen and Continue is not, got:\n%s", view)
+	}
+
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*Model)
+	if len(reply) != 0 || m.liveUI == nil {
+		t.Fatal("enter should not submit through an offscreen Continue while the option is visible")
+	}
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("enter should bring Continue on screen, got:\n%s", view)
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	select {
+	case got := <-reply:
+		if got.Outcome != "continue" || got.Inputs["cli"] != "claude" {
+			t.Fatalf("result = %+v, want continue with claude", got)
+		}
+	default:
+		t.Fatal("enter with Continue on screen should submit")
+	}
+}
+
+func TestLiveUIRequestEnterOnOffscreenInputMovesFocus(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	reply := make(chan model.UIStepResult, 1)
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "pick-cli",
+		Title:  "Pick CLI",
+		Body:   strings.Repeat("A long explanation that fills the pane. ", 80),
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "CLI",
+			Options: []string{"claude", "codex"},
+		}},
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Cancel", Outcome: "cancel"},
+		},
+	})
+	m.liveUIReply = reply
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(*Model)
+	assertFormAtTop(t, m, "a long form")
+
+	// Enter on an input only moves focus, so it is never held back.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*Model)
+	if len(reply) != 0 || m.liveUI == nil {
+		t.Fatal("enter on an input should move focus without submitting")
+	}
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("enter should move focus to Continue and show it, got %q", seg)
+	}
+}
+
+func TestLiveUIRequestFirstTerminalSizeKeepsFormAtTop(t *testing.T) {
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	pick := &StepNode{ID: "intro-ui", Type: NodeUI, Status: StatusInProgress, Parent: root}
+	root.Children = []*StepNode{pick}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.altScreen = true
+	m.running = true
+	// The terminal has not reported its size yet.
+	m.termWidth, m.termHeight = 0, 0
+
+	updated, _ := m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID:  "intro-ui",
+			Title:   "Intro",
+			Body:    strings.Repeat("A long explanation that fills the pane. ", firstSizeBodySentences),
+			Actions: []model.UIAction{{Label: "Continue", Outcome: "continue"}},
+		},
+		Reply: make(chan model.UIStepResult, 1),
+	})
+	m = updated.(*Model)
+	if !strings.Contains(tuistyle.Sanitize(m.View()), "[ Continue ]") {
+		t.Fatalf("precondition: Continue fits the fallback layout, got:\n%s", tuistyle.Sanitize(m.View()))
+	}
+
+	updated, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(*Model)
+	assertFormAtTop(t, m, "the first terminal size")
+}
+
+// firstSizeBodySentences makes a body whose Continue fits the fallback
+// layout but falls below an 80x24 terminal.
+const firstSizeBodySentences = 20
 
 // assertFormAtTop fails unless the live form shows its title.
 func assertFormAtTop(t *testing.T, m *Model, when string) {
