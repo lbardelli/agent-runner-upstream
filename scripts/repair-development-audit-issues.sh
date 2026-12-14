@@ -42,7 +42,7 @@ while IFS= read -r report; do
   audit_dir=$(dirname "$report")
   while IFS=$'\t' read -r issue_url title; do
     [ -n "$issue_url" ] || continue
-    issue=$(gh issue view "$issue_url" --repo Codagent-AI/agent-runner --json title,body,url)
+    issue=$(gh issue view "$issue_url" --repo lbardelli/agent-runner-upstream --json title,body,url)
     if ! jq -e '.title | startswith("[auto-audit] ")' >/dev/null <<<"$issue" || ! jq -e '.body == "-"' >/dev/null <<<"$issue"; then
       echo "SKIP not-placeholder  $(basename "$audit_dir")  $issue_url"
       continue

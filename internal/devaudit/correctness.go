@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	auditIssueRepository = "Codagent-AI/agent-runner"
+	auditIssueRepository = "lbardelli/agent-runner-upstream"
 	correctnessOutput    = "correctness.json"
 	correctnessSchema    = "correctness_v1"
 	maxCrosscheckOutput  = 256 * 1024
@@ -551,7 +551,7 @@ func candidateIssueTextBytes(candidate *CorrectnessCandidate) int {
 }
 
 func githubIssueURL(value string) bool {
-	return regexp.MustCompile(`^https://github\.com/Codagent-AI/agent-runner/issues/\d+$`).MatchString(value)
+	return regexp.MustCompile(`^https://github\.com/` + regexp.QuoteMeta(auditIssueRepository) + `/issues/\d+$`).MatchString(value)
 }
 
 func findingFor(candidate *CorrectnessCandidate, key, state, url, failure string) Finding {

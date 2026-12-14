@@ -184,7 +184,7 @@ The complete validated audit report SHALL be committed locally before external r
 
 ### Requirement: Audit issue bodies are durable and repairable
 
-GitHub issue publication SHALL pass the redacted issue body to the GitHub CLI on stdin through the explicit `--body-file -` option. A development-audit build SHALL provide a development-only repair operation, `audit repair-issues <audit-session-dir>`, that reads only the findings that audit's local report records as created. For each such finding, it SHALL restore the intended redacted body and durable markers only when GitHub reports that the linked issue in `Codagent-AI/agent-runner` has an `[auto-audit]` title prefix and a body that is exactly the historical `-` placeholder. It SHALL leave every other issue unchanged.
+GitHub issue publication SHALL pass the redacted issue body to the GitHub CLI on stdin through the explicit `--body-file -` option. A development-audit build SHALL provide a development-only repair operation, `audit repair-issues <audit-session-dir>`, that reads only the findings that audit's local report records as created. For each such finding, it SHALL restore the intended redacted body and durable markers only when GitHub reports that the linked issue in `lbardelli/agent-runner-upstream` has an `[auto-audit]` title prefix and a body that is exactly the historical `-` placeholder. It SHALL leave every other issue unchanged.
 
 #### Scenario: Issue is published with an explicit stdin body
 - **WHEN** the correctness stage creates an issue for a confirmed defect

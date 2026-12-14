@@ -6,7 +6,7 @@ REPO="${REPO-https://github.com/heroku/node-js-getting-started.git}"
 WORKDIR="${WORKDIR:-/home/linuxbrew/workspaces}"
 PROJECT_DIR="${PROJECT_DIR:-}"
 BREW_TAP="${BREW_TAP:-Codagent-AI/tap}"
-INSTALL_FROM="${INSTALL_FROM:-brew}"
+INSTALL_FROM="${INSTALL_FROM:-local}"
 INSTALL_AGENT_CLIS="${INSTALL_AGENT_CLIS:-1}"
 INSTALL_PROJECT_DEPS="${INSTALL_PROJECT_DEPS:-1}"
 LAUNCH_AGENT_RUNNER="${LAUNCH_AGENT_RUNNER:-0}"
@@ -17,7 +17,7 @@ RUNNER_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 usage() {
   cat <<'USAGE'
-Usage: docker-first-run-smoke.sh [--local] [--run]
+Usage: docker-first-run-smoke.sh [--local|--brew] [--run]
 
 Runs a manual Docker smoke test for Agent Runner. The container installs Agent
 Runner from Homebrew or this checkout, verifies that Agent Runner and its
@@ -26,9 +26,9 @@ leaves you in a shell so you can run Agent Runner for first-run setup and
 onboarding.
 
 Options:
-  --local   Build and install agent-runner from this checkout instead of the
-            published Homebrew cask. The agent-validator and agent-plugin
-            dependencies still install from Homebrew.
+  --local   Build and install agent-runner from this checkout (default). The
+            agent-validator and agent-plugin dependencies install from Homebrew.
+  --brew    Install the agent-runner cask from BREW_TAP instead.
   --run     Launch agent-runner automatically after setup.
   -h, --help
             Show this help.
@@ -41,8 +41,9 @@ Environment:
                         /home/linuxbrew/workspaces
   PROJECT_DIR           Project directory name inside WORKDIR. Defaults to the
                         basename of REPO, or agent-runner-first-run-smoke.
-  BREW_TAP              Homebrew tap to install from. Default: Codagent-AI/tap
-  INSTALL_FROM          Install agent-runner from brew or local. Default: brew
+  BREW_TAP              Homebrew tap for the dependencies (and the cask with
+                        --brew). Default: Codagent-AI/tap
+  INSTALL_FROM          Install agent-runner from brew or local. Default: local
   INSTALL_AGENT_CLIS    Install codex and claude CLIs with npm. Default: 1
   INSTALL_PROJECT_DEPS  Run npm ci/install in the cloned project when possible.
                         Default: 1
@@ -54,7 +55,7 @@ Environment:
 
 Examples:
   scripts/docker-first-run-smoke.sh
-  scripts/docker-first-run-smoke.sh --local
+  scripts/docker-first-run-smoke.sh --brew
   scripts/docker-first-run-smoke.sh --run
   REPO= scripts/docker-first-run-smoke.sh
 USAGE
@@ -64,6 +65,10 @@ while (($#)); do
   case "$1" in
     --local)
       INSTALL_FROM=local
+      shift
+      ;;
+    --brew)
+      INSTALL_FROM=brew
       shift
       ;;
     --run)

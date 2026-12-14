@@ -37,13 +37,13 @@ The correctness stage SHALL classify each candidate's scope as `workflow_executi
 
 ### Requirement: Confirmed new defects create focused GitHub issues
 
-For each confirmed, non-duplicate Agent Runner defect, the correctness stage SHALL create one GitHub issue in `Codagent-AI/agent-runner`. Each created issue SHALL be assigned the `Bug` issue type; a failure to set that type SHALL be recorded as a local warning without failing publication. Each created issue title SHALL begin with `[auto-audit]`. Each issue SHALL describe observed and expected behavior, affected run context, reproduction or verification guidance, and concise evidence sufficient for a maintainer to investigate.
+For each confirmed, non-duplicate Agent Runner defect, the correctness stage SHALL create one GitHub issue in `lbardelli/agent-runner-upstream`. Each created issue SHALL be assigned the `Bug` issue type; a failure to set that type SHALL be recorded as a local warning without failing publication. Each created issue title SHALL begin with `[auto-audit]`. Each issue SHALL describe observed and expected behavior, affected run context, reproduction or verification guidance, and concise evidence sufficient for a maintainer to investigate.
 
 Issue content SHALL redact credentials, secret-like values, private URLs, and identifying local paths. It SHALL avoid full transcripts, large command outputs, source dumps, or other unnecessary detailed evidence. The local audit report SHALL retain the relationship between the finding and the created issue.
 
 #### Scenario: New defect is confirmed
 - **WHEN** repository inspection and source-run evidence confirm a defect and no open duplicate exists
-- **THEN** the correctness stage files one focused issue in `Codagent-AI/agent-runner` with an `[auto-audit]` title prefix and records its URL locally
+- **THEN** the correctness stage files one focused issue in `lbardelli/agent-runner-upstream` with an `[auto-audit]` title prefix and records its URL locally
 
 #### Scenario: Several symptoms share one cause
 - **WHEN** multiple observed symptoms are verified as manifestations of the same defect
@@ -55,7 +55,7 @@ Issue content SHALL redact credentials, secret-like values, private URLs, and id
 
 ### Requirement: Open duplicates are not recreated or updated
 
-Before filing a confirmed defect, the correctness stage SHALL search open issues in `Codagent-AI/agent-runner` for the same underlying problem. When an open duplicate exists, it SHALL skip issue creation, SHALL NOT automatically comment on or modify the existing issue, and SHALL record the existing issue URL in the local audit report.
+Before filing a confirmed defect, the correctness stage SHALL search open issues in `lbardelli/agent-runner-upstream` for the same underlying problem. When an open duplicate exists, it SHALL skip issue creation, SHALL NOT automatically comment on or modify the existing issue, and SHALL record the existing issue URL in the local audit report.
 
 #### Scenario: Open duplicate exists
 - **WHEN** a confirmed defect matches an open issue for the same underlying problem
