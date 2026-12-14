@@ -239,7 +239,7 @@ A UI step with `actions` and no `inputs` SHALL render its actions as the only in
 
 ### Requirement: Document approval
 
-A `mode: ui` step MAY declare `document`, an interpolated path to the file the step asks the user to approve. A step that declares `document` SHALL declare an action whose outcome is `approve`; validation SHALL reject it otherwise, and SHALL reject `document` on any step that is not a UI step. At execution the path SHALL resolve against the run's working directory when relative, and the step SHALL fail without showing its form when the file does not exist. The form SHALL name the document above its actions.
+A `mode: ui` step MAY declare `document`, an interpolated path to the file the step asks the user to approve. A step that declares `document` SHALL declare an action whose outcome is `approve`; validation SHALL reject it otherwise, and SHALL reject `document` on any step that is not a UI step. At execution the path SHALL resolve against the run's working directory when relative, and SHALL otherwise be used exactly as interpolated, neither trimmed nor cleaned; displays SHALL sanitize it. The step SHALL fail without showing its form when the file does not exist. The form SHALL name the document above its actions.
 
 When the step resolves, its `step_end` audit event SHALL record `document` (the absolute path) and `document_sha256` alongside `ui_outcome`. `document_sha256` SHALL be the SHA-256 of the revision the preview showed when the step is approved while the preview is shown, and of the file's content when the decision was made otherwise. When the file cannot be read at that point, an approval SHALL fail the step, and any other decision, including a cancel, SHALL be recorded without `document_sha256`.
 
@@ -247,9 +247,9 @@ While a document approval is pending in the live run view, whichever row is sele
 
 - `a` SHALL resolve the step with outcome `approve`, whichever form control has focus.
 - `p` SHALL select the approval step and show the document's text below the form, scrolled into view, and a second `p` SHALL hide it.
-- `o` SHALL open the document in `$VISUAL`, else `$EDITOR`, read by the shell so that quoting and arguments are kept, and return to the run view when the editor exits, refreshing a shown preview. Without either variable it SHALL leave the step pending and say how to set one.
+- `o` SHALL open the document in `$VISUAL`, else `$EDITOR`, read by the shell so that quoting and arguments are kept, and return to the run view when the editor exits, refreshing a shown preview and bringing it into view. Without either variable it SHALL leave the step pending and say how to set one.
 
-While the preview is shown, every way of approving (`a`, or the form's Approve button) SHALL first check the file against the preview. When the file has changed or cannot be read, the step SHALL stay pending, the preview SHALL reload when the file can be read, and the run view SHALL say why.
+While the preview is shown, every way of approving (`a`, or the form's Approve button) SHALL first check the file against the preview. When the file has changed or cannot be read, the step SHALL stay pending, the preview SHALL reload when the file can be read and be brought into view, selecting the approval step and scrolling to it, and the run view SHALL say why.
 
 The help bar SHALL show these keys only while a document approval is pending. Neither `p` nor `o` SHALL resolve the step.
 
@@ -268,6 +268,10 @@ The help bar SHALL show these keys only while a document approval is pending. Ne
 #### Scenario: Preview before approving
 - **WHEN** a document approval is pending and the user presses `p`
 - **THEN** the approval step is selected, the document's text shows below the form, and the step stays pending
+
+#### Scenario: Changed document refused from another row
+- **WHEN** the preview is shown, another row is selected, the document changes, and the user presses `a`
+- **THEN** the step stays pending, the approval step is selected with the reloaded preview in view, and the run view says the document changed
 
 #### Scenario: Approval recorded against the approved revision
 - **WHEN** the user edits the document while the step waits and then approves it

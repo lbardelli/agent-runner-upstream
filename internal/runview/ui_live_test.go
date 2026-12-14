@@ -1826,11 +1826,13 @@ func TestLiveDocumentApprovalPreviewScrollsBelowATallForm(t *testing.T) {
 	}
 }
 
-func TestLiveDocumentApprovalPreviewReloadsAfterEditor(t *testing.T) {
+func TestLiveDocumentApprovalPreviewReloadsIntoViewAfterEditor(t *testing.T) {
 	t.Setenv("VISUAL", "true")
 	doc := writeDocument(t, "first draft\n")
-	m, _, _ := documentApprovalModel(t, doc, "")
-	m = pressKey(m, runeKey('p'))
+	m, _, approval := documentApprovalModel(t, doc, "")
+	// The editor is opened from another row, where the open preview is
+	// off screen.
+	m = pressKey(pressKey(m, runeKey('p')), tea.KeyMsg{Type: tea.KeyUp})
 
 	updated, cmd := m.Update(runeKey('o'))
 	m = updated.(*Model)
@@ -1843,6 +1845,9 @@ func TestLiveDocumentApprovalPreviewReloadsAfterEditor(t *testing.T) {
 	updated, _ = m.Update(documentEditorClosedMsg{})
 	m = updated.(*Model)
 
+	if m.selectedNode() != approval {
+		t.Fatalf("the refreshed preview should select the approval step, got %v", m.selectedNode())
+	}
 	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "edited in the editor") || strings.Contains(view, "first draft") {
 		t.Fatalf("preview should show the document as the editor left it:\n%s", view)
 	}
@@ -1861,6 +1866,24 @@ func TestLiveDocumentApprovalOpenWithoutEditorExplainsWhy(t *testing.T) {
 	}
 	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "$EDITOR") {
 		t.Fatalf("o without an editor should say how to set one:\n%s", view)
+	}
+}
+
+func TestLiveDocumentApprovalNoticeSanitizesTheDocumentPath(t *testing.T) {
+	// The path is used as named, so a terminal escape in a file name reaches
+	// the error the notice shows.
+	name := "\x1b]0;retitled\x07brief.md"
+	missing := filepath.Join(t.TempDir(), name)
+	m, _, _ := documentApprovalModel(t, missing, "")
+
+	m = pressKey(m, runeKey('p'))
+
+	view := m.View()
+	if !strings.Contains(view, "cannot preview document") {
+		t.Fatalf("a failed preview should say why:\n%s", view)
+	}
+	if strings.Contains(view, "\x1b]0;") || strings.Contains(view, "\x07") {
+		t.Fatalf("the notice passed the path's escape sequence to the terminal:\n%q", view)
 	}
 }
 
@@ -1953,27 +1976,48 @@ func waitForEditorArgs(t *testing.T, record string) []string {
 }
 
 func TestLiveDocumentApprovalRefusesARevisionThePreviewDidNotShow(t *testing.T) {
+	enter := func(m *Model) *Model { return pressKey(m, tea.KeyMsg{Type: tea.KeyEnter}) }
 	tests := []struct {
 		name    string
-		focus   func(*Model) *Model
+		body    string
+		focus   func(*testing.T, *Model) *Model
 		approve func(*Model) *Model
+		// reapprove approves the refreshed preview; nil means approve.
+		reapprove func(*Model) *Model
 	}{
 		{
 			name:    "a key",
-			focus:   func(m *Model) *Model { return m },
+			focus:   func(_ *testing.T, m *Model) *Model { return m },
+			approve: func(m *Model) *Model { return pressKey(m, runeKey('a')) },
+		},
+		{
+			// The preview stays open but off screen on another row, so the
+			// refreshed revision must be brought into view.
+			name:    "a key from another row",
+			focus:   func(_ *testing.T, m *Model) *Model { return pressKey(m, tea.KeyMsg{Type: tea.KeyUp}) },
 			approve: func(m *Model) *Model { return pressKey(m, runeKey('a')) },
 		},
 		{
 			name:    "Approve button",
-			focus:   func(m *Model) *Model { return pressKey(m, tea.KeyMsg{Type: tea.KeyRight}) },
-			approve: func(m *Model) *Model { return pressKey(m, tea.KeyMsg{Type: tea.KeyEnter}) },
+			focus:   func(_ *testing.T, m *Model) *Model { return pressKey(m, tea.KeyMsg{Type: tea.KeyRight}) },
+			approve: enter,
+		},
+		{
+			// The pane is scrolled up until the preview below the focused
+			// button is off screen. After the refusal the preview is in
+			// view and the button is not, so Enter first scrolls back to it.
+			name:      "Approve button above the preview",
+			body:      strings.Repeat("- evidence line\n", 80),
+			focus:     scrollPreviewBelowTheApproveButton,
+			approve:   enter,
+			reapprove: func(m *Model) *Model { return enter(enter(m)) },
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			doc := writeDocument(t, "first draft\n")
-			m, reply, _ := documentApprovalModel(t, doc, "")
-			m = tt.focus(pressKey(m, runeKey('p')))
+			m, reply, approval := documentApprovalModel(t, doc, tt.body)
+			m = tt.focus(t, pressKey(m, runeKey('p')))
 			if err := os.WriteFile(doc, []byte("changed on disk\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -1984,17 +2028,23 @@ func TestLiveDocumentApprovalRefusesARevisionThePreviewDidNotShow(t *testing.T) 
 				t.Fatalf("approved a revision the preview did not show: %+v", got)
 			default:
 			}
+			if m.selectedNode() != approval {
+				t.Fatalf("a refused approval should select the approval step, got %v", m.selectedNode())
+			}
 			view := tuistyle.Sanitize(m.View())
 			for _, want := range []string{"changed on disk", "changed since"} {
 				if !strings.Contains(view, want) {
-					t.Fatalf("a refused approval should refresh the preview and say why; missing %q:\n%s", want, view)
+					t.Fatalf("a refused approval should bring the refreshed preview into view and say why; missing %q:\n%s", want, view)
 				}
 			}
 			if strings.Contains(view, "first draft") {
 				t.Fatalf("the preview should no longer show the old revision:\n%s", view)
 			}
 
-			tt.approve(m)
+			if tt.reapprove == nil {
+				tt.reapprove = tt.approve
+			}
+			tt.reapprove(m)
 			want := sha256.Sum256([]byte("changed on disk\n"))
 			select {
 			case got := <-reply:
@@ -2006,6 +2056,25 @@ func TestLiveDocumentApprovalRefusesARevisionThePreviewDidNotShow(t *testing.T) 
 			}
 		})
 	}
+}
+
+// scrollPreviewBelowTheApproveButton focuses the Approve button, then
+// scrolls up until the preview's text is below the pane and only the form is
+// on screen.
+func scrollPreviewBelowTheApproveButton(t *testing.T, m *Model) *Model {
+	t.Helper()
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyRight})
+	for range 100 {
+		if !strings.Contains(tuistyle.Sanitize(m.View()), "first draft") {
+			break
+		}
+		m = pressKey(m, runeKey('k'))
+	}
+	view := tuistyle.Sanitize(m.View())
+	if strings.Contains(view, "first draft") || !strings.Contains(view, "Reject") {
+		t.Fatalf("setup: want the buttons on screen and the preview text below the pane:\n%s", view)
+	}
+	return m
 }
 
 func TestLiveDocumentApprovalPreviewScrollIgnoresFormTextLikeItsLabel(t *testing.T) {

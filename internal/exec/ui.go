@@ -169,26 +169,29 @@ func buildUIRequest(step *model.Step, ctx *model.ExecutionContext) (model.UIStep
 }
 
 // resolveUIDocument interpolates a UI step's document and resolves a relative
-// path against the run's working directory. The document must exist: a
-// missing file cannot be offered for approval.
+// path against the run's working directory. The path is used as named, never
+// trimmed or cleaned, so it cannot come to name a different file; displays
+// sanitize it. The document must exist: a missing file cannot be offered for
+// approval.
 func resolveUIDocument(step *model.Step, ctx *model.ExecutionContext) (string, error) {
 	if step.Document == "" {
 		return "", nil
 	}
-	raw, err := textfmt.InterpolateTyped(step.Document, ctx.Params, ctx.CapturedVariables, ctx.BuiltinVarsForStep(step.ID))
+	path, err := textfmt.InterpolateTyped(step.Document, ctx.Params, ctx.CapturedVariables, ctx.BuiltinVarsForStep(step.ID))
 	if err != nil {
 		return "", fmt.Errorf("document: %w", err)
 	}
-	raw = strings.TrimSpace(textfmt.StripANSI(raw))
-	if raw == "" {
+	if path == "" {
 		return "", fmt.Errorf("document: resolved to an empty path")
 	}
-	if !filepath.IsAbs(raw) && ctx.WorkingDir != "" {
-		raw = filepath.Join(ctx.WorkingDir, raw)
-	}
-	path, err := filepath.Abs(raw)
-	if err != nil {
-		return "", fmt.Errorf("document %s: %w", raw, err)
+	if !filepath.IsAbs(path) {
+		dir := ctx.WorkingDir
+		if dir == "" {
+			if dir, err = os.Getwd(); err != nil {
+				return "", fmt.Errorf("document %s: %w", path, err)
+			}
+		}
+		path = dir + string(filepath.Separator) + path
 	}
 	info, err := os.Stat(path)
 	if err != nil {

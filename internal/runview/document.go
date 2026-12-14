@@ -73,8 +73,9 @@ func (m *Model) documentApprovalHelpParts() []string {
 
 // documentChangedSincePreview keeps an approval from being recorded against
 // a revision the shown preview does not hold. When the document cannot be
-// read, or has changed since the preview read it, it reports true, reloads
-// the preview and says why; the user then approves what is shown.
+// read, or has changed since the preview read it, it reports true, brings the
+// reloaded preview on screen and says why; the user then approves what is
+// shown.
 func (m *Model) documentChangedSincePreview() bool {
 	if m.documentPreview == nil {
 		return false
@@ -87,8 +88,7 @@ func (m *Model) documentChangedSincePreview() bool {
 	if current.sha256 == m.documentPreview.sha256 {
 		return false
 	}
-	m.documentPreview = &current
-	m.rebuildDetail()
+	m.showDocumentPreview(current)
 	m.notice = "document changed since the preview; review it and approve again"
 	return true
 }
@@ -107,6 +107,14 @@ func (m *Model) toggleDocumentPreview() {
 		m.notice = "cannot preview document: " + err.Error()
 		return
 	}
+	m.showDocumentPreview(preview)
+}
+
+// showDocumentPreview puts preview below the approval form and brings it on
+// screen, selecting the approval step and scrolling to the preview. Every
+// revision the preview reads is shown this way, so an approval is never
+// recorded for one the user has not seen.
+func (m *Model) showDocumentPreview(preview previewedDocument) {
 	m.documentPreview = &preview
 	m.followLiveUI()
 	m.rebuildDetail()
@@ -212,8 +220,8 @@ func documentEditorCommand(path string, getenv func(string) string) (*osexec.Cmd
 	return nil, false
 }
 
-// handleDocumentEditorClosed reports an editor failure and refreshes a shown
-// preview with what the editor left on disk.
+// handleDocumentEditorClosed reports an editor failure and brings a shown
+// preview back on screen with what the editor left on disk.
 func (m *Model) handleDocumentEditorClosed(msg documentEditorClosedMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
 		m.notice = "editor failed: " + msg.err.Error()
@@ -223,10 +231,10 @@ func (m *Model) handleDocumentEditorClosed(msg documentEditorClosedMsg) (tea.Mod
 		if err != nil {
 			m.notice = "cannot preview document: " + err.Error()
 			m.hideDocumentPreview()
+			m.rebuildDetail()
 		} else {
-			m.documentPreview = &preview
+			m.showDocumentPreview(preview)
 		}
-		m.rebuildDetail()
 	}
 	// Restoring the terminal after the editor does not re-enable mouse mode.
 	return m, tea.EnableMouseCellMotion

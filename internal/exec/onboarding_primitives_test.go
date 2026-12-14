@@ -3,6 +3,7 @@ package exec
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -447,6 +448,75 @@ func TestExecuteUIStepResolvesRelativeDocumentFromRunWorkingDir(t *testing.T) {
 	}
 	if want := filepath.Join(run, "docs", "plan.md"); got != want {
 		t.Fatalf("request document = %q, want %q", got, want)
+	}
+}
+
+func TestExecuteUIStepUsesTheDocumentPathAsNamed(t *testing.T) {
+	// Each case puts a decoy where trimming or cleaning the named path would
+	// land: the step must offer, hash and record the file the path names.
+	tests := []struct {
+		name  string
+		named string // relative to the run's working directory
+		decoy string
+	}{
+		{name: "trailing space", named: "brief.md ", decoy: "brief.md"},
+		{name: "escape sequence", named: "\x1b[1mbrief.md", decoy: "brief.md"},
+		// link points at real/sub, so ".." leaves it into real, not into
+		// the working directory.
+		{name: "dot-dot after a symlink", named: "link/../brief.md", decoy: "brief.md"},
+	}
+	for _, tt := range tests {
+		for _, absolute := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s absolute=%v", tt.name, absolute), func(t *testing.T) {
+				dir := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(dir, "real", "sub"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(dir, "real", "sub"), filepath.Join(dir, "link")); err != nil {
+					t.Fatal(err)
+				}
+				named := dir + string(filepath.Separator) + tt.named
+				if err := os.WriteFile(named, []byte("named\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, tt.decoy), []byte("decoy\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				artifact := tt.named
+				if absolute {
+					artifact = named
+				}
+
+				recorder := &mockAuditLogger{}
+				ctx := model.NewRootContext(&model.RootContextOptions{
+					Params:       map[string]string{"artifact": artifact},
+					WorkflowFile: "test.yaml",
+					WorkingDir:   dir,
+				})
+				ctx.AuditLogger = recorder
+				var offered string
+				ctx.UIStepHandler = func(req *model.UIStepRequest) (model.UIStepResult, error) {
+					text, err := os.ReadFile(req.Document)
+					if err != nil {
+						t.Fatal(err)
+					}
+					offered = string(text)
+					return model.UIStepResult{Outcome: model.UIApproveOutcome}, nil
+				}
+				step := documentApprovalStep()
+				if outcome, err := ExecuteUIStep(&step, ctx, &mockLogger{}); err != nil || outcome != OutcomeSuccess {
+					t.Fatalf("ExecuteUIStep() = %s, %v; want success", outcome, err)
+				}
+
+				if offered != "named\n" {
+					t.Errorf("the approval offered %q, want the named file's text %q", offered, "named\n")
+				}
+				want := sha256.Sum256([]byte("named\n"))
+				if end := findAuditEvent(recorder.events, audit.EventStepEnd); end == nil || end.Data["document_sha256"] != hex.EncodeToString(want[:]) {
+					t.Errorf("step_end should record the named file's hash %x, got %+v", want, recorder.events)
+				}
+			})
+		}
 	}
 }
 
