@@ -1,6 +1,10 @@
 package runview
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"math"
 	"os"
 	osexec "os/exec"
 	"slices"
@@ -17,6 +21,14 @@ const documentPreviewLabel = "Document preview"
 // approval's document has exited.
 type documentEditorClosedMsg struct{ err error }
 
+// previewedDocument is a pending approval's document as the inline preview
+// read it: its text, capped at the run view's output limits, and the hash of
+// the whole file, which identifies the revision an approval is recorded for.
+type previewedDocument struct {
+	text   string
+	sha256 string
+}
+
 // pendingDocumentApproval reports whether the live run waits on a document
 // approval.
 func (m *Model) pendingDocumentApproval() bool {
@@ -32,6 +44,9 @@ func (m *Model) handleDocumentApprovalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd, b
 	}
 	switch msg.String() {
 	case "a":
+		if m.documentChangedSincePreview() {
+			return m, nil, true
+		}
 		m.liveUI.Approve()
 		m.resolveLiveUI()
 		return m, nil, true
@@ -50,77 +65,111 @@ func (m *Model) documentApprovalHelpParts() []string {
 		return nil
 	}
 	preview := "p preview"
-	if m.documentPreviewShown {
+	if m.documentPreview != nil {
 		preview = "p hide preview"
 	}
 	return []string{"a approve", preview, "o open"}
 }
 
+// documentChangedSincePreview keeps an approval from being recorded against
+// a revision the shown preview does not hold. When the document cannot be
+// read, or has changed since the preview read it, it reports true, reloads
+// the preview and says why; the user then approves what is shown.
+func (m *Model) documentChangedSincePreview() bool {
+	if m.documentPreview == nil {
+		return false
+	}
+	current, err := readDocumentPreview(m.liveUI.Document())
+	if err != nil {
+		m.notice = "cannot approve document: " + err.Error()
+		return true
+	}
+	if current.sha256 == m.documentPreview.sha256 {
+		return false
+	}
+	m.documentPreview = &current
+	m.rebuildDetail()
+	m.notice = "document changed since the preview; review it and approve again"
+	return true
+}
+
 // toggleDocumentPreview shows the document below the approval form, selecting
 // the approval step so the preview is on screen, or hides it again.
 func (m *Model) toggleDocumentPreview() {
-	if m.documentPreviewShown {
+	if m.documentPreview != nil {
 		m.hideDocumentPreview()
 		m.rebuildDetail()
 		m.detailOffset = 0
 		return
 	}
-	text, err := readDocumentPreview(m.liveUI.Document())
+	preview, err := readDocumentPreview(m.liveUI.Document())
 	if err != nil {
 		m.notice = "cannot preview document: " + err.Error()
 		return
 	}
-	m.documentPreview = text
-	m.documentPreviewShown = true
+	m.documentPreview = &preview
 	m.followLiveUI()
 	m.rebuildDetail()
 	m.scrollToDocumentPreview()
 }
 
 func (m *Model) hideDocumentPreview() {
-	m.documentPreview = ""
-	m.documentPreviewShown = false
+	m.documentPreview = nil
 }
 
 // addDocumentPreview places the preview after the live form in the selected
 // detail, so the form keeps its position at the top.
 func (m *Model) addDocumentPreview(doc *detailDocument, node *StepNode) {
-	if !m.documentPreviewShown || node == nil || node != m.liveUINode() {
+	if m.documentPreview == nil || node == nil || node != m.liveUINode() {
 		return
 	}
 	form := slices.IndexFunc(doc.sections, func(s detailSection) bool { return s.label == currentFormLabel })
 	if form < 0 {
 		return
 	}
-	preview := detailSection{label: documentPreviewLabel, kind: detailRailInput, body: m.documentPreview, copy: m.documentPreview}
+	text := m.documentPreview.text
+	preview := detailSection{label: documentPreviewLabel, kind: detailRailInput, body: text, copy: text}
 	doc.sections = slices.Insert(doc.sections, form+1, preview)
 }
 
 // scrollToDocumentPreview brings the preview's label to the top of the
-// detail pane.
+// detail pane. The label is searched for only below the form, so form text
+// that reads like it cannot divert the scroll.
 func (m *Model) scrollToDocumentPreview() {
-	lines := m.liveUIDetailLines(m.rightPaneWidth())
-	isLabel := func(label string) func(string) bool {
-		return func(line string) bool { return tuistyle.Sanitize(line) == "▎ "+label }
-	}
-	form := slices.IndexFunc(lines, isLabel(currentFormLabel))
-	if form < 0 {
+	lines, _, span := m.liveUIDetail(m.rightPaneWidth())
+	if span == nil {
 		return
 	}
-	if preview := slices.IndexFunc(lines[form:], isLabel(documentPreviewLabel)); preview >= 0 {
-		m.detailOffset = form + preview
+	// span clamps to the form's last line, so this is the form's last
+	// screen line.
+	_, formEnd := span(math.MaxInt)
+	below := min(formEnd+1, len(lines))
+	isLabel := func(line string) bool { return tuistyle.Sanitize(line) == "▎ "+documentPreviewLabel }
+	if preview := slices.IndexFunc(lines[below:], isLabel); preview >= 0 {
+		m.detailOffset = below + preview
 		m.clampDetailOffset(m.detailLineCount)
 	}
 }
 
 // readDocumentPreview reads a document for the inline preview, keeping at
-// most the run view's output limits from its start.
-func readDocumentPreview(path string) (string, error) {
-	content, err := os.ReadFile(path)
+// most the run view's output limits from its start, and hashes the whole
+// file as it goes. Memory stays within the preview cap whatever the file's
+// size.
+func readDocumentPreview(path string) (previewedDocument, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return previewedDocument{}, err
 	}
-	text := string(content)
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	head, err := io.ReadAll(io.LimitReader(io.TeeReader(f, h), maxOutputBytes+1))
+	if err != nil {
+		return previewedDocument{}, err
+	}
+	if _, err := io.Copy(h, f); err != nil {
+		return previewedDocument{}, err
+	}
+	text := string(head)
 	truncated := false
 	if len(text) > maxOutputBytes {
 		text = text[:maxOutputBytes]
@@ -137,7 +186,7 @@ func readDocumentPreview(path string) (string, error) {
 	if text == "" {
 		text = "(empty document)"
 	}
-	return text, nil
+	return previewedDocument{text: text, sha256: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
 // openDocumentInEditor hands the terminal to the user's editor on the
@@ -152,12 +201,12 @@ func (m *Model) openDocumentInEditor() tea.Cmd {
 }
 
 // documentEditorCommand builds the command that opens path in $VISUAL, else
-// $EDITOR. The variable is split on spaces, so it may carry arguments such
-// as "code -w".
+// $EDITOR. The shell reads the variable, as git does, so it may quote a path
+// that has spaces and carry arguments such as "code -w".
 func documentEditorCommand(path string, getenv func(string) string) (*osexec.Cmd, bool) {
 	for _, key := range []string{"VISUAL", "EDITOR"} {
-		if fields := strings.Fields(getenv(key)); len(fields) > 0 {
-			return osexec.Command(fields[0], append(fields[1:], path)...), true
+		if editor := strings.TrimSpace(getenv(key)); editor != "" {
+			return osexec.Command("sh", "-c", editor+` "$@"`, editor, path), true
 		}
 	}
 	return nil, false
@@ -169,13 +218,13 @@ func (m *Model) handleDocumentEditorClosed(msg documentEditorClosedMsg) (tea.Mod
 	if msg.err != nil {
 		m.notice = "editor failed: " + msg.err.Error()
 	}
-	if m.documentPreviewShown && m.pendingDocumentApproval() {
-		text, err := readDocumentPreview(m.liveUI.Document())
+	if m.documentPreview != nil && m.pendingDocumentApproval() {
+		preview, err := readDocumentPreview(m.liveUI.Document())
 		if err != nil {
 			m.notice = "cannot preview document: " + err.Error()
 			m.hideDocumentPreview()
 		} else {
-			m.documentPreview = text
+			m.documentPreview = &preview
 		}
 		m.rebuildDetail()
 	}

@@ -137,6 +137,10 @@ type UIStepResult struct {
 	Outcome  string
 	Inputs   map[string]string
 	Canceled bool
+	// DocumentSHA256 is the hash of the document revision the UI showed and
+	// checked before approving it. Empty leaves the executor to hash the file
+	// as it is when the decision arrives.
+	DocumentSHA256 string
 }
 
 // Validate checks that a Loop has valid field combinations.

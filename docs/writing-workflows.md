@@ -223,15 +223,17 @@ A UI step that asks the user to sign off on a file names it with `document`. The
   outcome_capture: decision
 ```
 
-`document` is interpolated. A relative path resolves against the run's working directory, as it would for a shell step. The step fails if the file does not exist.
+`document` is interpolated. A relative path resolves against the run's working directory. The step fails if the file does not exist.
 
 While the run waits on the approval, these keys work from any row of the live run view:
 
 - `a` approves.
 - `p` shows the document below the form, or hides it again.
-- `o` opens the document in `$VISUAL`, or `$EDITOR` if `$VISUAL` is not set. The run view comes back when the editor exits.
+- `o` opens the document in `$VISUAL`, or `$EDITOR` if `$VISUAL` is not set. The shell reads the variable, so it can quote a path that has spaces and carry arguments such as `code -w`. The run view comes back when the editor exits.
 
-The step's `step_end` audit event records `document` (the absolute path) and `document_sha256` (the file's hash when the decision was made) next to `ui_outcome`.
+While the preview is shown, an approval is checked against it: if the file has changed since the preview was read, the run view reloads the preview and asks you to approve again instead of approving.
+
+The step's `step_end` audit event records `document` (the absolute path) and `document_sha256` next to `ui_outcome`. The hash is of the revision the preview showed when you approved with the preview open, and of the file when the decision was made otherwise. If the file can no longer be read, an approval fails the step, while any other decision is still recorded, without a hash.
 
 ## Loops
 

@@ -283,6 +283,14 @@ func (m *Model) approveAction() (int, bool) {
 	return 0, false
 }
 
+// EnterApproves reports whether Enter, in the current state, fires a document
+// approval's "approve" action.
+func (m *Model) EnterApproves() bool {
+	enter, ok := m.EnterAction()
+	approve, isApproval := m.approveAction()
+	return ok && isApproval && enter == approve
+}
+
 // Approve fires a document approval's "approve" action whatever control has
 // focus. It reports false, leaving the form open, when the form is not a
 // document approval.

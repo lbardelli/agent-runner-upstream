@@ -2,10 +2,14 @@ package runview
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1860,19 +1864,184 @@ func TestLiveDocumentApprovalOpenWithoutEditorExplainsWhy(t *testing.T) {
 	}
 }
 
-func TestDocumentEditorCommandPrefersVisualAndKeepsArguments(t *testing.T) {
-	env := map[string]string{"VISUAL": "code -w", "EDITOR": "vi"}
-	cmd, ok := documentEditorCommand("/work/brief.md", func(key string) string { return env[key] })
-	if !ok {
-		t.Fatal("documentEditorCommand() found no editor")
+func TestDocumentEditorCommandRunsVisualElseEditorWithQuotedArguments(t *testing.T) {
+	visual, visualArgs := recordingEditor(t)
+	editor, editorArgs := recordingEditor(t)
+	doc := "/work/my brief.md"
+	env := map[string]string{"VISUAL": "'" + visual + "' --wait", "EDITOR": "'" + editor + "'"}
+	run := func() {
+		t.Helper()
+		cmd, ok := documentEditorCommand(doc, func(key string) string { return env[key] })
+		if !ok {
+			t.Fatal("documentEditorCommand() found no editor")
+		}
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("editor command failed: %v", err)
+		}
 	}
-	if diff := cmp.Diff([]string{"code", "-w", "/work/brief.md"}, cmd.Args); diff != "" {
-		t.Fatalf("editor args mismatch (-want +got):\n%s", diff)
+
+	run()
+	if diff := cmp.Diff([]string{"--wait", doc}, waitForEditorArgs(t, visualArgs)); diff != "" {
+		t.Fatalf("$VISUAL args mismatch (-want +got):\n%s", diff)
+	}
+	if _, err := os.Stat(editorArgs); !os.IsNotExist(err) {
+		t.Fatalf("$EDITOR ran although $VISUAL is set: %v", err)
 	}
 
 	delete(env, "VISUAL")
-	cmd, _ = documentEditorCommand("/work/brief.md", func(key string) string { return env[key] })
-	if diff := cmp.Diff([]string{"vi", "/work/brief.md"}, cmd.Args); diff != "" {
-		t.Fatalf("EDITOR fallback args mismatch (-want +got):\n%s", diff)
+	run()
+	if diff := cmp.Diff([]string{doc}, waitForEditorArgs(t, editorArgs)); diff != "" {
+		t.Fatalf("$EDITOR fallback args mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestLiveDocumentApprovalOpenLaunchesTheConfiguredEditor(t *testing.T) {
+	editor, args := recordingEditor(t)
+	t.Setenv("VISUAL", "'"+editor+"' --wait")
+	doc := writeDocument(t, "brief\n")
+	m, _, _ := documentApprovalModel(t, doc, "")
+
+	p := tea.NewProgram(m, tea.WithInput(strings.NewReader("")), tea.WithOutput(io.Discard), tea.WithoutRenderer(), tea.WithoutSignalHandler())
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Run()
+		done <- err
+	}()
+	p.Send(runeKey('o'))
+	got := waitForEditorArgs(t, args)
+	p.Quit()
+	if err := <-done; err != nil {
+		t.Fatalf("run view program failed: %v", err)
+	}
+
+	if diff := cmp.Diff([]string{"--wait", doc}, got); diff != "" {
+		t.Fatalf("o should open the document in $VISUAL (-want +got):\n%s", diff)
+	}
+}
+
+// recordingEditor writes an editor script, in a directory whose name has a
+// space, that records its arguments one per line. It returns the script and
+// the path of the record.
+func recordingEditor(t *testing.T) (script, record string) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "my editor")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script = filepath.Join(dir, "edit.sh")
+	record = filepath.Join(dir, "args")
+	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q && mv %q %q\n", record+".tmp", record+".tmp", record)
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return script, record
+}
+
+func waitForEditorArgs(t *testing.T, record string) []string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		data, err := os.ReadFile(record)
+		if err == nil {
+			return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the editor was not launched: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestLiveDocumentApprovalRefusesARevisionThePreviewDidNotShow(t *testing.T) {
+	tests := []struct {
+		name    string
+		focus   func(*Model) *Model
+		approve func(*Model) *Model
+	}{
+		{
+			name:    "a key",
+			focus:   func(m *Model) *Model { return m },
+			approve: func(m *Model) *Model { return pressKey(m, runeKey('a')) },
+		},
+		{
+			name:    "Approve button",
+			focus:   func(m *Model) *Model { return pressKey(m, tea.KeyMsg{Type: tea.KeyRight}) },
+			approve: func(m *Model) *Model { return pressKey(m, tea.KeyMsg{Type: tea.KeyEnter}) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := writeDocument(t, "first draft\n")
+			m, reply, _ := documentApprovalModel(t, doc, "")
+			m = tt.focus(pressKey(m, runeKey('p')))
+			if err := os.WriteFile(doc, []byte("changed on disk\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			m = tt.approve(m)
+			select {
+			case got := <-reply:
+				t.Fatalf("approved a revision the preview did not show: %+v", got)
+			default:
+			}
+			view := tuistyle.Sanitize(m.View())
+			for _, want := range []string{"changed on disk", "changed since"} {
+				if !strings.Contains(view, want) {
+					t.Fatalf("a refused approval should refresh the preview and say why; missing %q:\n%s", want, view)
+				}
+			}
+			if strings.Contains(view, "first draft") {
+				t.Fatalf("the preview should no longer show the old revision:\n%s", view)
+			}
+
+			tt.approve(m)
+			want := sha256.Sum256([]byte("changed on disk\n"))
+			select {
+			case got := <-reply:
+				if got.Outcome != model.UIApproveOutcome || got.DocumentSHA256 != hex.EncodeToString(want[:]) {
+					t.Fatalf("result = %+v, want approve of the refreshed revision %x", got, want)
+				}
+			default:
+				t.Fatal("approving the refreshed preview should resolve the step")
+			}
+		})
+	}
+}
+
+func TestLiveDocumentApprovalPreviewScrollIgnoresFormTextLikeItsLabel(t *testing.T) {
+	body := "Document preview\n" + strings.Repeat("- evidence line\n", 80)
+	m, _, _ := documentApprovalModel(t, writeDocument(t, "Ship the approve key.\n"), body)
+
+	m = pressKey(m, runeKey('p'))
+
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "Ship the approve key.") {
+		t.Fatalf("p should scroll to the preview, not to form text that reads like its label:\n%s", view)
+	}
+}
+
+func TestReadDocumentPreviewKeepsLargeDocumentsOutOfMemory(t *testing.T) {
+	doc := filepath.Join(t.TempDir(), "large.md")
+	content := []byte(strings.Repeat("0123456789abcde\n", 1<<20)) // 16 MiB
+	if err := os.WriteFile(doc, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256(content)
+
+	// Not parallel: other tests must not allocate while this one measures.
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	preview, err := readDocumentPreview(doc)
+	runtime.ReadMemStats(&after)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.sha256 != hex.EncodeToString(want[:]) || !strings.HasSuffix(preview.text, "press o to open the whole document") {
+		t.Fatalf("preview = %d bytes ending %q with hash %s; want a truncated preview of a file hashing to %x",
+			len(preview.text), preview.text[max(0, len(preview.text)-60):], preview.sha256, want)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 4<<20 {
+		t.Fatalf("previewing a 16 MiB document allocated %d bytes; want the read capped", allocated)
 	}
 }

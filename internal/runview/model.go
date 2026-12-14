@@ -155,10 +155,9 @@ type Model struct {
 	// its node when the audit trail does not show it in progress.
 	liveUIPrefix string
 	liveUIReply  chan<- model.UIStepResult
-	// documentPreview holds a pending approval's document text while
-	// documentPreviewShown shows it below the form.
-	documentPreview      string
-	documentPreviewShown bool
+	// documentPreview is the pending approval's document while it is shown
+	// below the form, or nil.
+	documentPreview *previewedDocument
 }
 
 // ResumeAgentCLI returns the agent CLI name captured from a ResumeMsg in
@@ -814,6 +813,9 @@ func (m *Model) handleLiveUIKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "enter" && m.holdEnterForOffscreenAction() {
 		return m, nil
 	}
+	if msg.String() == "enter" && m.liveUI.EnterApproves() && m.documentChangedSincePreview() {
+		return m, nil
+	}
 
 	next, _ := m.liveUI.Update(msg)
 	if updated, ok := next.(*uistep.Model); ok {
@@ -829,9 +831,14 @@ func (m *Model) handleLiveUIKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 // resolveLiveUI sends the finished form's result to the waiting step and
-// clears the form.
+// clears the form. An approval made while the preview is shown carries the
+// previewed revision's hash: every approve path has just checked that the
+// file still matches it.
 func (m *Model) resolveLiveUI() {
 	result := m.liveUI.Result()
+	if m.documentPreview != nil && !result.Canceled && result.Outcome == model.UIApproveOutcome {
+		result.DocumentSHA256 = m.documentPreview.sha256
+	}
 	reply := m.liveUIReply
 	m.liveUI = nil
 	m.liveUIStepID = ""

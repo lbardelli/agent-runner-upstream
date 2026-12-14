@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,7 +45,7 @@ func ExecuteUIStep(step *model.Step, ctx *model.ExecutionContext, log Logger) (S
 	}
 	// The document may have been edited while the step waited, so the
 	// decision is recorded against the revision present when it was made.
-	document, err := documentEvidence(request.Document)
+	document, err := documentEvidence(request.Document, result)
 	if err != nil {
 		emitUIEnd(ctx, prefix, startTime, step, "failed", "", nil, err)
 		return OutcomeFailed, err
@@ -69,17 +70,41 @@ func ExecuteUIStep(step *model.Step, ctx *model.ExecutionContext, log Logger) (S
 }
 
 // documentEvidence identifies a UI step's document for the audit log by path
-// and content hash. It returns nil when the step names no document.
-func documentEvidence(path string) (map[string]any, error) {
+// and content hash: the hash of the revision the UI checked, else of the file
+// now. It returns nil when the step names no document. Only an approval
+// needs the hash: any other decision is recorded without it when the file
+// cannot be read.
+func documentEvidence(path string, result model.UIStepResult) (map[string]any, error) {
 	if path == "" {
 		return nil, nil
 	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("document %s: %w", path, err)
+	evidence := map[string]any{"document": path}
+	if result.DocumentSHA256 != "" {
+		evidence["document_sha256"] = result.DocumentSHA256
+		return evidence, nil
 	}
-	sum := sha256.Sum256(content)
-	return map[string]any{"document": path, "document_sha256": hex.EncodeToString(sum[:])}, nil
+	sum, err := hashFile(path)
+	if err != nil {
+		if !result.Canceled && result.Outcome == model.UIApproveOutcome {
+			return nil, fmt.Errorf("document %s: %w", path, err)
+		}
+		return evidence, nil
+	}
+	evidence["document_sha256"] = sum
+	return evidence, nil
+}
+
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func emitUIEnd(ctx *model.ExecutionContext, prefix string, startTime time.Time, step *model.Step, outcome, uiOutcome string, document map[string]any, err error) {
@@ -143,8 +168,8 @@ func buildUIRequest(step *model.Step, ctx *model.ExecutionContext) (model.UIStep
 	return model.UIStepRequest{StepID: step.ID, Title: title, Body: body, Document: document, Actions: actions, Inputs: inputs}, nil
 }
 
-// resolveUIDocument interpolates a UI step's document and resolves it against
-// the working directory, as a shell step would. The document must exist: a
+// resolveUIDocument interpolates a UI step's document and resolves a relative
+// path against the run's working directory. The document must exist: a
 // missing file cannot be offered for approval.
 func resolveUIDocument(step *model.Step, ctx *model.ExecutionContext) (string, error) {
 	if step.Document == "" {
@@ -157,6 +182,9 @@ func resolveUIDocument(step *model.Step, ctx *model.ExecutionContext) (string, e
 	raw = strings.TrimSpace(textfmt.StripANSI(raw))
 	if raw == "" {
 		return "", fmt.Errorf("document: resolved to an empty path")
+	}
+	if !filepath.IsAbs(raw) && ctx.WorkingDir != "" {
+		raw = filepath.Join(ctx.WorkingDir, raw)
 	}
 	path, err := filepath.Abs(raw)
 	if err != nil {
