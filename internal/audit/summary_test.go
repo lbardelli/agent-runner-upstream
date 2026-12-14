@@ -394,3 +394,27 @@ func TestSummaryAgentCallOptionalEvidence(t *testing.T) {
 		t.Fatalf("%+v", summary.AgentCalls)
 	}
 }
+
+func TestLatestRunEndedUsesLatestTopLevelLifecycle(t *testing.T) {
+	cases := map[string]struct {
+		log  string
+		want bool
+	}{
+		"ended":                 {"t run_start {}\nt run_end {\"outcome\":\"abandoned\"}\n", true},
+		"no run_end":            {"t run_start {}\nt step_start {}\n", false},
+		"restarted after end":   {"t run_start {}\nt run_end {}\nt run_start {}\n", false},
+		"only a nested run_end": {"t run_start {}\nt [sub] run_end {}\n", false},
+		"empty":                 {"", false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ended, err := LatestRunEnded(strings.NewReader(tc.log))
+			if err != nil {
+				t.Fatalf("LatestRunEnded() error = %v", err)
+			}
+			if ended != tc.want {
+				t.Fatalf("LatestRunEnded() = %v, want %v", ended, tc.want)
+			}
+		})
+	}
+}

@@ -158,6 +158,35 @@ func LatestRunCompleted(r io.Reader) (bool, error) {
 	return completed, nil
 }
 
+// LatestRunEnded reports whether the latest top-level run lifecycle in r has
+// a top-level run_end, whatever its outcome. A later run_start resets it.
+func LatestRunEnded(r io.Reader) (bool, error) {
+	ended := false
+	err := visitAuditLines(r, func(lineNo int, line string) error {
+		if strings.TrimSpace(line) == "" {
+			return nil
+		}
+		event, err := parseAuditLine(line)
+		if err != nil {
+			return fmt.Errorf("parse audit line %d: %w", lineNo, err)
+		}
+		if event.Prefix != "" {
+			return nil
+		}
+		switch event.Type {
+		case EventRunStart:
+			ended = false
+		case EventRunEnd:
+			ended = true
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return ended, nil
+}
+
 func visitAuditLines(r io.Reader, visit func(lineNo int, line string) error) error {
 	reader := bufio.NewReader(r)
 	var record []byte

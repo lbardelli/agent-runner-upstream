@@ -51,6 +51,8 @@ type Coordinator struct {
 	onPark   func()
 	parkOnce sync.Once
 	parked   chan struct{}
+	// parks counts the goroutines parked so far, the workflow runner's or not.
+	parks int
 }
 
 // NewCoordinator creates a Coordinator for a live workflow run.

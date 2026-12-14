@@ -68,7 +68,8 @@ func CloseHeld(sessionDir string) error {
 }
 
 // writeClosedMarker atomically publishes the closed marker in sessionDir and
-// syncs the directory. The caller must hold the run lock.
+// syncs the directory. On any error the marker is left unpublished. The
+// caller must hold the run lock.
 func writeClosedMarker(sessionDir string) error {
 	tmp, err := os.CreateTemp(sessionDir, ClosedMarkerName+"-*.tmp")
 	if err != nil {
@@ -87,9 +88,15 @@ func writeClosedMarker(sessionDir string) error {
 		return fmt.Errorf("write closed marker: %w", err)
 	}
 	// Without this, a crash can lose the renamed marker after Close reported
-	// success, and a later resume would execute the run.
+	// success, and a later resume would execute the run. A failed sync
+	// withdraws the marker: a close that reports failure must leave the run
+	// resumable.
 	if err := syncRunDirectory(sessionDir); err != nil {
-		return fmt.Errorf("sync closed marker: %w", err)
+		err = fmt.Errorf("sync closed marker: %w", err)
+		if removeErr := os.Remove(filepath.Join(sessionDir, ClosedMarkerName)); removeErr != nil {
+			return errors.Join(err, fmt.Errorf("withdraw closed marker: %w", removeErr))
+		}
+		return err
 	}
 	return nil
 }

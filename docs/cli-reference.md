@@ -168,7 +168,9 @@ Run it from the run's project directory, as with `--resume`. The command takes
 the run lock and writes the closed marker (see
 [Run State and Audit](run-state-and-audit.md#closed-runs)). It is refused, and
 the run is left unchanged, while a live runner holds the lock. Closing an
-already closed run succeeds. A closed run stays readable for inspection, audit,
+already closed run succeeds. For an abandoned run whose `audit.log` is missing
+its `run_end`, closing also appends the abandoned `run_end`, marked
+`"repaired": true`. A closed run stays readable for inspection, audit,
 and retention. To cancel a run you are watching, press `x` in the live run view
 instead: it stops the run, including any running command or script, closes
 it, and returns to the run list.

@@ -1422,7 +1422,12 @@ type abandonableRun interface {
 // run is stopped and marked abandoned, then the app returns to the run list.
 func cancelLiveRun(run abandonableRun, coord liveRunCanceler, resultCh <-chan runner.WorkflowResult, sessionDir, originCwd string) liveTUIResult {
 	if err := abandonLiveRun(run, coord, resultCh, liveRunQuitCleanupTimeout, os.Stderr); err != nil {
-		fmt.Fprintf(os.Stderr, "agent-runner: cannot mark run %s abandoned: %v\n", filepath.Base(sessionDir), err)
+		runID := filepath.Base(sessionDir)
+		if errors.Is(err, runner.ErrRunEndNotRecorded) {
+			fmt.Fprintf(os.Stderr, "agent-runner: run %s was abandoned, but its audit log is incomplete: %v\nAdd the missing run_end with: agent-runner close %s\n", runID, err, runID)
+		} else {
+			fmt.Fprintf(os.Stderr, "agent-runner: cannot mark run %s abandoned: %v\n", runID, err)
+		}
 		return liveTUIResult{exitCode: 1, sessionDir: sessionDir}
 	}
 	return liveTUIResult{exitCode: execRunnerResume("", originCwd), sessionDir: sessionDir}

@@ -79,6 +79,32 @@ func TestCloseCommand(t *testing.T) {
 			t.Fatalf("completed closed run was refused instead of opening for inspection: %q", out)
 		}
 	})
+	t.Run("adds the missing run_end of an abandoned run", func(t *testing.T) {
+		dir := newRun("close-abandoned")
+		state, err := stateio.ReadState(filepath.Join(dir, "state.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		state.Abandoned = true
+		if err := stateio.WriteState(&state, dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "audit.log"), []byte("2026-07-25T00:00:00Z run_start {}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if code := dispatchRunCommand([]string{"close", "close-abandoned"}, &commandFlags{}); code != 0 {
+				t.Fatalf("close exit = %d", code)
+			}
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "audit.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(string(data), " run_end "); n != 1 || !strings.Contains(string(data), `"outcome":"abandoned"`) {
+			t.Fatalf("audit.log = %q, want one abandoned run_end", data)
+		}
+	})
 	t.Run("refuses an active run", func(t *testing.T) {
 		dir := newRun("close-active")
 		before, _ := os.ReadFile(filepath.Join(dir, "state.json"))

@@ -88,10 +88,11 @@ func TestStopForQuitCancelsSupervisedAgentAndReapsProcessGroup(t *testing.T) {
 	if !processGone(childPID) {
 		t.Fatalf("term-ignoring descendant %d survived quit cleanup", childPID)
 	}
+	waitParks(t, coord, 1)
 	select {
 	case <-returned:
 		t.Fatal("canceled RunAgent returned to the runner; quit must not let the step record a result")
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 }
 
@@ -177,16 +178,19 @@ func assertStopBlocksLaterProcessLaunches(t *testing.T, stop func(*Coordinator))
 		"step":        func() { coord.PrepareForStep(false) },
 		"interactive": func() { _ = coord.BeforeInteractive() },
 	}
+	parks := 0
 	for name, launch := range launches {
 		returned := make(chan struct{})
 		go func() {
 			defer close(returned)
 			launch()
 		}()
+		parks++
+		waitParks(t, coord, parks)
 		select {
 		case <-returned:
 			t.Fatalf("%s launch returned after the stop; later steps must not start", name)
-		case <-time.After(100 * time.Millisecond):
+		default:
 		}
 	}
 	for _, marker := range []string{"agent.ran", "shell.ran", "subprocess.ran"} {
@@ -196,7 +200,26 @@ func assertStopBlocksLaterProcessLaunches(t *testing.T, stop func(*Coordinator))
 	}
 }
 
-// waitParked waits until a goroutine has parked on the coordinator. The
+func (c *Coordinator) parkCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.parks
+}
+
+// waitParks waits until n goroutines have parked on the coordinator, the
+// workflow runner's or not. The timeout only bounds a failing test.
+func waitParks(t *testing.T, c *Coordinator, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for c.parkCount() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines parked, want %d", c.parkCount(), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// waitParked waits until the workflow runner has parked on the coordinator. The
 // timeout only bounds a failing test.
 func waitParked(t *testing.T, c *Coordinator) {
 	t.Helper()
@@ -311,8 +334,9 @@ func TestStopForCancelStopsSubprocessGroup(t *testing.T) {
 // pipes open after the cancel stopped the group. The runner must still park,
 // so the cancel can record the abandoned run.
 func TestStopForCancelParksDespiteDetachedChildHoldingOutput(t *testing.T) {
-	// set -m puts the background child in a process group of its own.
-	body := `set -m; sleep 60 & echo $! > child.pid; echo $$ > step.pid; wait`
+	// The child explicitly moves to a process group of its own, then keeps
+	// the inherited stdout and stderr open.
+	body := `perl -e 'setpgrp(0, 0); exec @ARGV' sleep 60 & echo $! > child.pid; echo $$ > step.pid; wait`
 	for name, launch := range subprocessLaunches(t) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -328,6 +352,7 @@ func TestStopForCancelParksDespiteDetachedChildHoldingOutput(t *testing.T) {
 				_ = syscall.Kill(-stepPID, syscall.SIGKILL)
 				_ = syscall.Kill(-childPID, syscall.SIGKILL)
 			})
+			waitOwnProcessGroup(t, childPID)
 
 			coord.StopForCancel(5*time.Second, nil)
 
@@ -336,6 +361,22 @@ func TestStopForCancelParksDespiteDetachedChildHoldingOutput(t *testing.T) {
 				t.Fatal("the detached child is gone; the test no longer holds the output pipes open")
 			}
 		})
+	}
+}
+
+// waitOwnProcessGroup waits until pid leads a process group of its own.
+func waitOwnProcessGroup(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pgid, err := syscall.Getpgid(pid)
+		if err == nil && pgid == pid {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d is in group %d (err %v), want a group of its own", pid, pgid, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -363,10 +404,11 @@ func TestStopForCancelRunsHookOnlyWhereTheWorkflowRunnerParks(t *testing.T) {
 	if result := coord.StopForCancel(2*time.Second, func() { parks++ }); result.Canceled != 1 || result.TimedOut {
 		t.Fatalf("StopForCancel() = %+v, want the worker's agent stopped", result)
 	}
+	waitParks(t, coord, 1) // the worker
 	select {
 	case <-coord.parked:
 		t.Fatal("the cancel's hook ran where an agent-call worker parked, before the workflow runner stopped")
-	case <-time.After(200 * time.Millisecond):
+	default:
 	}
 
 	go coord.PrepareForStep(false) // the workflow runner reaches its next hold point

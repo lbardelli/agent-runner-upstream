@@ -50,6 +50,21 @@ func TestCloseSyncsRunDirectoryAfterPublishingMarker(t *testing.T) {
 	if synced != dir {
 		t.Fatalf("synced %q, want the run directory %q", synced, dir)
 	}
+	// A close that reports failure must not leave the run refused on resume.
+	if closed, err := IsClosed(dir); err != nil || closed {
+		t.Fatalf("after a failed Close: closed=%v err=%v, want the marker withdrawn", closed, err)
+	}
+
+	if pid, err := Acquire(dir); err != nil || pid != 0 {
+		t.Fatalf("Acquire: pid=%d err=%v", pid, err)
+	}
+	defer Delete(dir)
+	if err := CloseHeld(dir); !errors.Is(err, failure) {
+		t.Fatalf("CloseHeld() error = %v, want the directory sync failure", err)
+	}
+	if closed, err := IsClosed(dir); err != nil || closed {
+		t.Fatalf("after a failed CloseHeld: closed=%v err=%v, want the marker withdrawn", closed, err)
+	}
 }
 
 func TestCloseRefusesActiveRun(t *testing.T) {

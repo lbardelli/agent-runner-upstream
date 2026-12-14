@@ -3,12 +3,16 @@ package runner
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
+	"github.com/codagent/agent-runner/internal/audit"
 	"github.com/codagent/agent-runner/internal/model"
 	"github.com/codagent/agent-runner/internal/runlock"
+	"github.com/codagent/agent-runner/internal/stateio"
 )
 
 // ResultAbandoned is the run_end outcome of a run the user canceled.
@@ -127,5 +131,55 @@ func recordAbandoned(rs *runState) error {
 		return err
 	}
 	finalizeRun(rs, ResultAbandoned)
+	return runEndRecorded(rs.sessionDir)
+}
+
+// ErrRunEndNotRecorded reports an abandoned run whose top-level run_end is
+// missing from audit.log. The run is otherwise abandoned; RepairAbandonedRunEnd,
+// which `agent-runner close` runs, adds the missing event.
+var ErrRunEndNotRecorded = errors.New("run_end is missing from audit.log")
+
+// runEndRecorded reads audit.log back and reports ErrRunEndNotRecorded unless
+// its latest top-level lifecycle has a run_end.
+func runEndRecorded(sessionDir string) error {
+	f, err := os.Open(filepath.Join(sessionDir, "audit.log")) // #nosec G304 -- path is the run's own audit log
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRunEndNotRecorded, err)
+	}
+	defer func() { _ = f.Close() }()
+	ended, err := audit.LatestRunEnded(f)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRunEndNotRecorded, err)
+	}
+	if !ended {
+		return ErrRunEndNotRecorded
+	}
 	return nil
+}
+
+// RepairAbandonedRunEnd appends the abandoned run_end that an abandoned run's
+// audit.log is missing. It reports whether it added one: a run that was not
+// abandoned, or whose run_end is recorded, is left alone.
+func RepairAbandonedRunEnd(sessionDir string) (bool, error) {
+	state, err := stateio.ReadState(filepath.Join(sessionDir, "state.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !state.Abandoned || runEndRecorded(sessionDir) == nil {
+		return false, nil
+	}
+	logger, err := audit.NewLogger(filepath.Join(sessionDir, "audit.log"))
+	if err != nil {
+		return false, err
+	}
+	data := map[string]any{"outcome": string(ResultAbandoned), "completed": false, "repaired": true}
+	logger.Emit(audit.Event{Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Type: audit.EventRunEnd, Data: data})
+	logger.Close()
+	if err := runEndRecorded(sessionDir); err != nil {
+		return false, err
+	}
+	return true, nil
 }
