@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -168,6 +169,90 @@ func TestCanceledRunRecordsOneAbandonedOutcomeWhereRunnerIsHeld(t *testing.T) {
 	}
 
 	assertAbandoned(t, handle.SessionDir)
+}
+
+// boundaryRunner holds the runner at step boundaries once stopped, as the
+// live run's process runner does after a cancel: there it records the
+// abandoned outcome, then blocks until the test ends.
+type boundaryRunner struct {
+	hookRunner
+	handle  *RunHandle
+	stopped atomic.Bool
+	unpark  chan struct{}
+}
+
+func (r *boundaryRunner) BeforeStep() {
+	if r.stopped.Load() {
+		r.handle.RecordAbandoned()
+		<-r.unpark
+	}
+}
+
+// A cancel confirmed between steps holds the runner before the next step in
+// any scope: a later step, even one its skip_if skips, is neither evaluated
+// nor recorded.
+func TestCancelRecordsNoLaterStep(t *testing.T) {
+	for _, scope := range []string{"top-level", "group", "loop", "sub-workflow"} {
+		t.Run(scope, func(t *testing.T) {
+			maxIterations := 1
+			steps := []model.Step{
+				shellStep("first", "first"),
+				{ID: "later-step", Command: "echo later", SkipIf: "previous_success"},
+			}
+			switch scope {
+			case "group":
+				steps = []model.Step{{ID: "group", Steps: steps}}
+			case "loop":
+				steps = []model.Step{{ID: "loop", Loop: &model.Loop{Max: &maxIterations}, Steps: steps}}
+			case "sub-workflow":
+				source := "name: child\nsteps:\n  - id: first\n    command: first\n  - id: later-step\n    command: echo later\n    skip_if: previous_success\n"
+				steps = []model.Step{{ID: "child", Workflow: writeWorkflowFile(t, t.TempDir(), "child-v1.0.yaml", source)}}
+			}
+			w := model.Workflow{Name: "cancel", Steps: steps}
+			w.ApplyDefaults()
+			runner := &boundaryRunner{unpark: make(chan struct{})}
+			runner.onShell = func(cmd string) {
+				if cmd == "first" {
+					runner.handle.RequestAbandon()
+					runner.stopped.Store(true)
+				}
+			}
+			handle, err := PrepareRun(&w, nil, &Options{
+				SessionDir: t.TempDir(), ProcessRunner: runner, GlobExpander: &mockGlob{}, Log: &DiscardLogger{},
+			})
+			if err != nil {
+				t.Fatalf("PrepareRun: %v", err)
+			}
+			runner.handle = handle
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				ExecuteFromHandle(handle, nil)
+			}()
+			// Registered after the session directory, so it runs before its removal.
+			t.Cleanup(func() {
+				close(runner.unpark)
+				<-finished
+			})
+
+			select {
+			case <-handle.Abandoned():
+			case <-time.After(5 * time.Second):
+				t.Fatal("the abandoned outcome was never recorded")
+			}
+			if err := handle.AbandonErr(); err != nil {
+				t.Fatalf("AbandonErr() = %v", err)
+			}
+			data, err := os.ReadFile(filepath.Join(handle.SessionDir, "audit.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(data), "later-step") {
+				t.Fatalf("audit.log records the step after the cancel:\n%s", data)
+			}
+			assertAbandoned(t, handle.SessionDir)
+		})
+	}
 }
 
 // A run canceled just as its last step finishes, before the runner could be

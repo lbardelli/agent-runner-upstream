@@ -43,6 +43,14 @@ type ConditionRunner interface {
 	RunCondition(cmd string) (int, error)
 }
 
+// StepBoundary is implemented by a ProcessRunner that must hold the runner at
+// each step boundary, such as the live run's: once the user has quit or
+// canceled the run, BeforeStep never returns, so no later step is evaluated
+// or recorded.
+type StepBoundary interface {
+	BeforeStep()
+}
+
 // ShouldSkipStep evaluates a step's skip_if condition. For "previous_success",
 // it returns true when the previous step in scope succeeded. For "sh:<cmd>",
 // it interpolates the command, runs it through the shell, and returns true
@@ -51,7 +59,14 @@ type ConditionRunner interface {
 // The shell form discards its output, so evaluation output does not leak into
 // the TUI live-run view or clobber the surrounding step's output files. It runs
 // through runner when runner is a ConditionRunner, and directly otherwise.
+//
+// Every scope calls it first for each step, container or leaf, so it is the
+// step boundary: when runner is a StepBoundary, it is held there before the
+// condition is evaluated or any of the step's events are recorded.
 func ShouldSkipStep(skipIf string, ctx *model.ExecutionContext, stepID string, runner ProcessRunner) (bool, error) {
+	if boundary, ok := runner.(StepBoundary); ok {
+		boundary.BeforeStep()
+	}
 	if skipIf == "" {
 		return false, nil
 	}

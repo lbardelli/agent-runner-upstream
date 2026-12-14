@@ -420,12 +420,20 @@ func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir stri
 	}, nil
 }
 
-// RunCondition runs a skip_if shell condition with its output discarded. Like
-// a shell step, it never starts once the user has quit or canceled the run, a
-// cancel stops it with its process group, and its result never reaches the
-// runner after either.
-func (r *tuiProcessRunner) RunCondition(cmd string) (int, error) {
+// BeforeStep holds the workflow runner at a step boundary once the user has
+// quit or canceled the run.
+func (r *tuiProcessRunner) BeforeStep() {
 	r.coord.holdIfQuitting(false)
+}
+
+// RunCondition runs a skip_if shell condition with its output discarded. Like
+// a shell step, it shows the run view first, restoring the terminal an
+// interactive step left suspended, so the user can cancel while it runs; it
+// never starts once the user has quit or canceled the run, a cancel stops it
+// with its process group, and its result never reaches the runner after
+// either.
+func (r *tuiProcessRunner) RunCondition(cmd string) (int, error) {
+	r.coord.PrepareForStep(false)
 	c := exec.Command("sh", "-c", cmd) // #nosec G204 -- skip_if command comes from workflow YAML
 	err := r.coord.runSubprocess(c)
 	r.coord.holdIfQuitting(false)

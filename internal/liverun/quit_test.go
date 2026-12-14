@@ -255,6 +255,35 @@ func subprocessLaunches(t *testing.T) map[string]func(runner iexec.ProcessRunner
 	}
 }
 
+// A skip_if shell condition right after an interactive step runs with the run
+// view restored, so the user can cancel while it runs.
+func TestConditionAfterInteractiveStepRestoresRunView(t *testing.T) {
+	program := &mockProgram{}
+	coord := NewCoordinator(program, "")
+	runner := coord.TUIProcessRunner(unusedRunner{})
+	if err := coord.BeforeInteractive(); err != nil {
+		t.Fatal(err)
+	}
+	if err := coord.AfterInteractive(); err != nil {
+		t.Fatal(err)
+	}
+	workdir := t.TempDir()
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		_, _ = runner.(iexec.ConditionRunner).RunCondition("cd '" + workdir + "' || exit 1; echo $$ > condition.pid; while [ ! -e release ]; do sleep 0.01; done")
+	}()
+	readPID(t, filepath.Join(workdir, "condition.pid"))
+	_, restored := program.counts()
+	if err := os.WriteFile(filepath.Join(workdir, "release"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	<-returned
+	if restored != 1 || !program.hasMsg(t, "resumed") {
+		t.Fatalf("terminal restored %d times while the condition ran, want once with the run view resumed", restored)
+	}
+}
+
 // A shell command or script running when the user quits keeps running, but
 // when it finishes its result must never reach the runner: recording it would
 // overwrite the state left at the quit.

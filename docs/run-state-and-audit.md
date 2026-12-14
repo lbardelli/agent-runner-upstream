@@ -42,7 +42,8 @@ any other run.
 Pressing `x` in the live run view, and confirming, cancels the run you are
 watching. Agent Runner stops the active step, including any running agent,
 shell command or script and their child processes (SIGTERM, then SIGKILL after
-the termination grace), and starts no later step or `skip_if` shell condition. It then closes the run under
+the termination grace). No later step is evaluated or recorded, not even as
+skipped, and no `skip_if` shell condition starts. It then closes the run under
 its own lock, sets `abandoned: true` and `abandonedExecutionSessionId` (the
 execution that canceled it) in `state.json`, appends a top-level
 `run_end` with `outcome: "abandoned"` to `audit.log`, and returns to the run
