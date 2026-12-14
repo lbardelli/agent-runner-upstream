@@ -659,6 +659,59 @@ func TestRunWorkflowToleratedPreStartFailureDoesNotBlameEarlierStep(t *testing.T
 	}
 }
 
+// conditionRunner is a mockRunner that runs skip_if shell conditions itself,
+// as the live run's process runner does so a quit or cancel can hold them.
+type conditionRunner struct {
+	mockRunner
+	conditions []string
+}
+
+func (r *conditionRunner) RunCondition(cmd string) (int, error) {
+	r.conditions = append(r.conditions, cmd)
+	return 0, nil
+}
+
+// Every scope evaluates a skip_if shell condition through the process runner
+// when it runs conditions, never on a process of its own: the live run's
+// runner must be able to keep it from starting after a cancel.
+func TestRunWorkflowRunsSkipIfShellThroughConditionRunner(t *testing.T) {
+	for _, scope := range []string{"top-level", "group", "loop", "sub-workflow"} {
+		t.Run(scope, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "condition.ran")
+			condition := "touch " + marker
+			maxIterations := 1
+			steps := []model.Step{{ID: "guarded", Command: "echo guarded", SkipIf: "sh: " + condition}}
+			switch scope {
+			case "group":
+				steps = []model.Step{{ID: "group", Steps: steps}}
+			case "loop":
+				steps = []model.Step{{ID: "loop", Loop: &model.Loop{Max: &maxIterations}, Steps: steps}}
+			case "sub-workflow":
+				source := "name: child\nsteps:\n  - id: guarded\n    command: echo guarded\n    skip_if: 'sh: " + condition + "'\n"
+				steps = []model.Step{{ID: "child", Workflow: writeWorkflowFile(t, t.TempDir(), "child-v1.0.yaml", source)}}
+			}
+			w := model.Workflow{Name: "test", Steps: steps}
+			w.ApplyDefaults()
+			processRunner := &conditionRunner{}
+			result, err := RunWorkflow(&w, map[string]string{}, &Options{
+				ProcessRunner: processRunner, GlobExpander: &mockGlob{}, Log: &mockLog{}, SessionDir: t.TempDir(),
+			})
+			if err != nil || result != ResultSuccess {
+				t.Fatalf("result = %q, err = %v, want success", result, err)
+			}
+			if diff := cmp.Diff([]string{condition}, processRunner.conditions); diff != "" {
+				t.Fatalf("conditions run through the process runner (-want +got):\n%s", diff)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("the condition ran outside the process runner: stat %s: %v", marker, err)
+			}
+			if len(processRunner.calls) != 0 {
+				t.Fatalf("process calls = %v, want none: the guarded step is skipped", processRunner.calls)
+			}
+		})
+	}
+}
+
 func TestRunWorkflowReplayPreservesCheckEvidenceAfterPreStartFailure(t *testing.T) {
 	for _, toleratedIntermediate := range []bool{false, true} {
 		t.Run(fmt.Sprintf("tolerated-intermediate=%t", toleratedIntermediate), func(t *testing.T) {

@@ -134,6 +134,7 @@ type PostFinalizationHook func(PostFinalizationSummary) error
 type RunHandle struct {
 	rs         *runState
 	startIndex int
+	gate       outcomeGate
 
 	// SessionDir is the run's session directory (e.g. ~/.agent-runner/projects/.../runs/<id>).
 	SessionDir string
@@ -677,7 +678,7 @@ func executeSteps(rs *runState, startIndex int) WorkflowResult {
 }
 
 func executeTopLevelStep(rs *runState, step *model.Step, index int, steps []model.Step, basePath []model.NestingSegment) (result WorkflowResult, terminal, rewound bool, nextIndex int) {
-	skip, err := exec.ShouldSkipStep(step.SkipIf, rs.ctx, step.ID)
+	skip, err := exec.ShouldSkipStep(step.SkipIf, rs.ctx, step.ID, rs.runner)
 	if err != nil {
 		rs.ctx.StepFailure = model.StepFailure{Kind: model.FailureStep}
 		exec.RecordPreStartFailure(rs.ctx, step, audit.BuildPrefix(nestingToAuditInfo(rs.ctx), step.ID), err)
@@ -1134,6 +1135,12 @@ func ExecuteFromHandle(h *RunHandle, opts *Options) WorkflowResult {
 		}
 	}
 	result := executeSteps(h.rs, h.startIndex)
+	if !h.gate.claimFinish() {
+		// The user canceled the run before it finished: it ends abandoned
+		// whatever its steps did.
+		h.RecordAbandoned()
+		return ResultAbandoned
+	}
 	finalizeRun(h.rs, result)
 	return result
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/codagent/agent-runner/internal/liverun"
 	"github.com/codagent/agent-runner/internal/model"
 	"github.com/codagent/agent-runner/internal/runlock"
+	"github.com/codagent/agent-runner/internal/stateio"
 	"github.com/codagent/agent-runner/internal/tuistyle"
 )
 
@@ -2423,6 +2424,158 @@ func TestModel_LiveRun_QuitAfterDone_NoConfirm(t *testing.T) {
 	}
 	if !m.ExitRequested() {
 		t.Error("q after done should mark exit requested")
+	}
+}
+
+func pressRune(m *Model, key string) (*Model, tea.Cmd) {
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
+	return next.(*Model), cmd
+}
+
+func TestModel_LiveRun_CancelHintAndConfirmation(t *testing.T) {
+	m := newLiveModel()
+	if !strings.Contains(strings.Join(m.helpBarParts(), "   "), "x cancel run") {
+		t.Fatalf("live run help bar missing cancel hint: %q", m.helpBarParts())
+	}
+	if !strings.Contains(m.renderLegend(), "cancel the run") {
+		t.Fatal("live run legend missing the cancel entry")
+	}
+
+	m, cmd := pressRune(m, "x")
+	if cmd != nil {
+		t.Fatal("x should ask for confirmation before canceling")
+	}
+	v := m.View()
+	for _, want := range []string{"abandoned", "cannot be resumed", "Cancel the run?"} {
+		if !containsString(v, want) {
+			t.Errorf("cancel confirm view missing %q: %q", want, v)
+		}
+	}
+	if m.CancelRequested() || !m.running {
+		t.Fatal("opening the cancel confirmation must not cancel the run")
+	}
+}
+
+// Cancel stops the active step whatever it runs, so the prompt says so with
+// or without an active agent and never promises a subprocess keeps running.
+func TestModel_LiveRun_CancelConfirmDescribesActiveStep(t *testing.T) {
+	for _, agents := range []int{0, 1} {
+		m := newLiveModel()
+		m.Update(liverun.ActiveAgentsMsg{Count: agents})
+		m, _ = pressRune(m, "x")
+		v := m.View()
+		if !containsString(v, "stops the active step") || !containsString(v, "command or script") || containsString(v, "keeps running") {
+			t.Fatalf("cancel confirm view with %d agents = %q, want the active step and any command or script stopped", agents, v)
+		}
+	}
+}
+
+func TestModel_LiveRun_CancelConfirmAcceptRequestsCancel(t *testing.T) {
+	m := newLiveModel()
+	m, _ = pressRune(m, "x")
+
+	m, cmd := pressRune(m, "y")
+	if cmd == nil {
+		t.Fatal("confirming cancel should quit the live-run program")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatalf("confirm cancel command = %T, want tea.QuitMsg", cmd())
+	}
+	if !m.CancelRequested() {
+		t.Fatal("confirming cancel should mark the run for cancellation")
+	}
+	if m.ExitRequested() {
+		t.Fatal("confirming cancel must not request app exit")
+	}
+}
+
+func TestModel_LiveRun_CancelConfirmDecline(t *testing.T) {
+	for _, key := range []string{"n", "esc"} {
+		t.Run(key, func(t *testing.T) {
+			m := newLiveModel()
+			m, _ = pressRune(m, "x")
+
+			var cmd tea.Cmd
+			if key == "esc" {
+				var next tea.Model
+				next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+				m = next.(*Model)
+			} else {
+				m, cmd = pressRune(m, key)
+			}
+			if cmd != nil || m.CancelRequested() || !m.running {
+				t.Fatalf("declining cancel: cmd=%v cancel=%v running=%v, want the run untouched", cmd, m.CancelRequested(), m.running)
+			}
+			if containsString(m.View(), "Cancel the run?") {
+				t.Fatal("declining cancel should dismiss the confirmation")
+			}
+		})
+	}
+}
+
+func TestModel_LiveRun_CancelUnavailableOnceRunFinishes(t *testing.T) {
+	m := newLiveModel()
+	m, _ = pressRune(m, "x")
+	m.Update(liverun.ExecDoneMsg{Result: "success"})
+	if containsString(m.View(), "Cancel the run?") {
+		t.Fatal("the cancel confirmation should close when the workflow finishes")
+	}
+	m, _ = pressRune(m, "y")
+	if m.CancelRequested() {
+		t.Fatal("a finished run must not be canceled")
+	}
+
+	m, cmd := pressRune(m, "x")
+	if cmd != nil || m.CancelRequested() || containsString(m.View(), "Cancel the run?") {
+		t.Fatal("x after the run finished should do nothing")
+	}
+	if strings.Contains(strings.Join(m.helpBarParts(), "   "), "x cancel run") {
+		t.Fatalf("finished run help bar still offers cancel: %q", m.helpBarParts())
+	}
+	if strings.Contains(m.renderLegend(), "cancel the run") {
+		t.Fatal("finished run legend still offers cancel")
+	}
+}
+
+func TestModel_CancelUnavailableOutsideLiveRun(t *testing.T) {
+	tree := liveTree()
+	m := newTestModel(tree, FromList)
+	m.active = true
+
+	m, cmd := pressRune(m, "x")
+	if cmd != nil || m.CancelRequested() || containsString(m.View(), "Cancel the run?") {
+		t.Fatal("x outside the live run view should do nothing")
+	}
+	if strings.Contains(strings.Join(m.helpBarParts(), "   "), "x cancel run") {
+		t.Fatalf("inspected run help bar offers cancel: %q", m.helpBarParts())
+	}
+	if strings.Contains(m.renderLegend(), "cancel the run") {
+		t.Fatal("inspected run legend offers cancel")
+	}
+}
+
+func TestNew_AbandonedRunShowsAbandonedWithoutResume(t *testing.T) {
+	sessionDir := t.TempDir()
+	state := model.RunState{
+		WorkflowFile: filepath.Join(t.TempDir(), "gone.yaml"),
+		WorkflowName: "work",
+		CurrentStep:  model.CurrentStep{Nested: &model.NestedStepState{StepID: "build"}},
+		Abandoned:    true,
+	}
+	if err := stateio.WriteState(&state, sessionDir); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := New(sessionDir, sessionDir, FromList)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	status := tuistyle.Sanitize(m.styledRunStatus())
+	if !strings.Contains(status, "abandoned") || strings.Contains(status, "resume") {
+		t.Fatalf("run status = %q, want abandoned without a resume hint", status)
+	}
+	if m.canResumeRun() {
+		t.Fatal("an abandoned run must not offer resume")
 	}
 }
 

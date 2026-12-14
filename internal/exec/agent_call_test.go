@@ -388,7 +388,7 @@ func TestAgentCallHandlerRunsFreshProfileAutonomousHeadless(t *testing.T) {
 		t.Fatal(err)
 	}
 	adapter := &callTestAdapter{discovered: "fresh-session"}
-	runner := &callTestRunner{result: ProcessResult{Started: true, Stdout: "raw"}}
+	runner := &callTestRunner{result: ProcessResult{Started: true, Stdout: "raw"}, started: make(chan AgentProcessOptions, 1)}
 	options := testAgentCallOptions(workdir, runner, adapter)
 	options.Context.EngineRef = "engine enrichment must be ignored"
 	options.Context.LastSessionStepID = "prior"
@@ -411,6 +411,11 @@ func TestAgentCallHandlerRunsFreshProfileAutonomousHeadless(t *testing.T) {
 	}
 	if !acceptedBeforeLaunch || response.CallID == "" {
 		t.Fatalf("acceptance boundary not observed before launch: %#v", response)
+	}
+	// The child runs on a worker goroutine, not the workflow runner's: a live
+	// run must be able to tell the two apart when it stops.
+	if launched := <-runner.started; !IsAgentCallWorker(launched.Context) {
+		t.Fatal("called child's process context is not marked as an agent-call worker")
 	}
 	input := adapter.inputs[0]
 	if input.Context != cli.ContextAutonomousHeadless || input.Resume || input.Workdir != childWorkdir || input.Model != "override-model" {

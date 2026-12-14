@@ -122,6 +122,9 @@ func (m *Model) styledRunStatus() string {
 	if m.active {
 		return tuistyle.StatusSuccess.Render("active")
 	}
+	if m.abandoned {
+		return tuistyle.StatusInactive.Bold(true).Render("abandoned")
+	}
 	status := m.rootStatus()
 	switch status {
 	case StatusFailed:

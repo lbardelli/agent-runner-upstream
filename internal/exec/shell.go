@@ -34,15 +34,39 @@ var runSkipShell = func(cmd string) (int, error) {
 // inheritance. It is replaced in focused executor tests.
 var interactiveShellRunnerFn = interactive.RunTerminal
 
+// ConditionRunner is implemented by a ProcessRunner that runs skip_if shell
+// conditions itself, such as the live run's, which must not start one once
+// the user has quit or canceled the run.
+type ConditionRunner interface {
+	// RunCondition runs cmd through the shell, discarding its output, and
+	// returns its exit code.
+	RunCondition(cmd string) (int, error)
+}
+
+// StepBoundary is implemented by a ProcessRunner that must hold the runner at
+// each step boundary, such as the live run's: once the user has quit or
+// canceled the run, BeforeStep never returns, so no later step is evaluated
+// or recorded.
+type StepBoundary interface {
+	BeforeStep()
+}
+
 // ShouldSkipStep evaluates a step's skip_if condition. For "previous_success",
 // it returns true when the previous step in scope succeeded. For "sh:<cmd>",
 // it interpolates the command, runs it through the shell, and returns true
 // when the exit code is 0. An empty skip_if returns (false, nil).
 //
-// The shell form runs directly via os/exec — bypassing ProcessRunner — so
-// evaluation output does not leak into the TUI live-run view or clobber the
-// surrounding step's output files.
-func ShouldSkipStep(skipIf string, ctx *model.ExecutionContext, stepID string) (bool, error) {
+// The shell form discards its output, so evaluation output does not leak into
+// the TUI live-run view or clobber the surrounding step's output files. It runs
+// through runner when runner is a ConditionRunner, and directly otherwise.
+//
+// Every scope calls it first for each step, container or leaf, so it is the
+// step boundary: when runner is a StepBoundary, it is held there before the
+// condition is evaluated or any of the step's events are recorded.
+func ShouldSkipStep(skipIf string, ctx *model.ExecutionContext, stepID string, runner ProcessRunner) (bool, error) {
+	if boundary, ok := runner.(StepBoundary); ok {
+		boundary.BeforeStep()
+	}
 	if skipIf == "" {
 		return false, nil
 	}
@@ -51,7 +75,11 @@ func ShouldSkipStep(skipIf string, ctx *model.ExecutionContext, stepID string) (
 		if err != nil {
 			return false, fmt.Errorf("skip_if interpolation: %w", err)
 		}
-		exitCode, runErr := runSkipShell(expanded)
+		run := runSkipShell
+		if conditionRunner, ok := runner.(ConditionRunner); ok {
+			run = conditionRunner.RunCondition
+		}
+		exitCode, runErr := run(expanded)
 		if runErr != nil {
 			return false, fmt.Errorf("skip_if shell: %w", runErr)
 		}

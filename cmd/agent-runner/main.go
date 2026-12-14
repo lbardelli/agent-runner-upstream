@@ -48,6 +48,7 @@ import (
 	"github.com/codagent/agent-runner/internal/runs"
 	"github.com/codagent/agent-runner/internal/runview"
 	"github.com/codagent/agent-runner/internal/stateio"
+	"github.com/codagent/agent-runner/internal/textfmt"
 	"github.com/codagent/agent-runner/internal/themeprompt"
 	"github.com/codagent/agent-runner/internal/tuistyle"
 	"github.com/codagent/agent-runner/internal/usersettings"
@@ -63,6 +64,10 @@ var currentExecutable = os.Executable
 var execProcess = syscall.Exec
 
 const liveRunImmediateAltScreenEnv = "AGENT_RUNNER_LIVE_RUN_IMMEDIATE_ALT_SCREEN"
+
+// returnToRunListEnv marks a `--resume` relaunch that returns an active TUI
+// session to the run list, so it opens the list without first-run setup.
+const returnToRunListEnv = "AGENT_RUNNER_RETURN_TO_RUN_LIST"
 const agentRunnerExecutableEnv = "AGENT_RUNNER_EXECUTABLE"
 
 type themeDeps struct {
@@ -479,7 +484,7 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "  --until <step-id>\n\tStop after the named top-level step\n")
 		fmt.Fprintf(os.Stderr, "  -v, -version\n\tPrint version and exit\n")
 		fmt.Fprintf(os.Stderr, "\nCommands:\n")
-		fmt.Fprintf(os.Stderr, "  close <run-id>\n\tClose an interrupted run so that --resume refuses it\n")
+		fmt.Fprintf(os.Stderr, "  close <run-id | session-dir>\n\tClose an interrupted run so that --resume refuses it\n")
 	}
 
 	// --profile is extracted from the full argv before flag parsing so a single
@@ -1054,7 +1059,35 @@ func openInspectTUI(runID, sessionDir, projectDir string) int {
 }
 
 func handleListWithProfile(profile config.ProfileOverride) int {
+	if takeReturnToRunList() {
+		return handleReturnToRunList(profile)
+	}
 	return handleListWithDepsProfile(listview.InitialTabCurrentDir, defaultFirstRunDeps, profile)
+}
+
+// takeReturnToRunList reports whether this process was relaunched to return
+// an active TUI session to the run list, and clears the marker so no process
+// it starts inherits it.
+func takeReturnToRunList() bool {
+	if os.Getenv(returnToRunListEnv) != "1" {
+		return false
+	}
+	_ = os.Unsetenv(returnToRunListEnv)
+	return true
+}
+
+// handleReturnToRunList opens the run list for a TUI session that was
+// already running, such as after a canceled run, without the first-run setup
+// that a fresh launch of the list goes through.
+func handleReturnToRunList(profile config.ProfileOverride) int {
+	if err := requireTTY(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if code := ensureThemeForTUI(defaultThemeDeps); code != 0 {
+		return code
+	}
+	return handleListAfterFirstRunWithProfile(listview.InitialTabCurrentDir, defaultFirstRunDeps, nil, profile)
 }
 
 func handleListWithDeps(initialTab listview.InitialTab, firstRun firstRunDeps) int {
@@ -1303,6 +1336,9 @@ func runLiveTUIWithResult(h *runner.RunHandle, opts liveTUIOptions) liveTUIResul
 		fmt.Fprintf(os.Stderr, "agent-runner: %v\n", err)
 		return liveTUIResult{exitCode: 1, sessionDir: h.SessionDir}
 	}
+	if rv.CancelRequested() {
+		return cancelLiveRun(h, coord, resultCh, h.SessionDir, rv.OriginCwd())
+	}
 	if rv.ExitRequested() {
 		stopLiveRunForQuit(coord, liveRunQuitCleanupTimeout, os.Stderr)
 	}
@@ -1370,6 +1406,67 @@ func stopLiveRunForQuit(coord liveRunQuitStopper, timeout time.Duration, stderr 
 	}
 }
 
+type liveRunCanceler interface {
+	StopForCancel(timeout time.Duration, onPark func()) liverun.QuitResult
+}
+
+// abandonableRun is the runner's side of a cancel; *runner.RunHandle
+// implements it.
+type abandonableRun interface {
+	RequestAbandon() bool
+	RecordAbandoned()
+	Abandoned() <-chan struct{}
+	AbandonErr() error
+}
+
+// cancelLiveRun handles a live run the user canceled from the run view: the
+// run is stopped and marked abandoned, then the app returns to the run list.
+func cancelLiveRun(run abandonableRun, coord liveRunCanceler, resultCh <-chan runner.WorkflowResult, sessionDir, originCwd string) liveTUIResult {
+	if err := abandonLiveRun(run, coord, resultCh, liveRunQuitCleanupTimeout, os.Stderr); err != nil {
+		reportAbandonFailure(os.Stderr, err, sessionDir)
+		return liveTUIResult{exitCode: 1, sessionDir: sessionDir}
+	}
+	return liveTUIResult{exitCode: execRunnerResume("", originCwd), sessionDir: sessionDir}
+}
+
+// reportAbandonFailure explains why a cancel could not be fully recorded. A
+// missing run_end comes with the close command that adds it, naming the
+// run's session directory so it works for a run started with --session-dir
+// and from any working directory.
+func reportAbandonFailure(w io.Writer, err error, sessionDir string) {
+	runID := filepath.Base(sessionDir)
+	switch {
+	case errors.Is(err, runner.ErrRunEndNotRecorded):
+		_, _ = fmt.Fprintf(w, "agent-runner: run %s was abandoned, but its audit log is incomplete: %v\nAdd the missing run_end with: agent-runner close %s\n", runID, err, textfmt.ShellQuote(sessionDir))
+	case errors.Is(err, runner.ErrMetricsNotRecorded):
+		_, _ = fmt.Fprintf(w, "agent-runner: run %s was abandoned, but its run metrics are incomplete: %v\n", runID, err)
+	default:
+		_, _ = fmt.Fprintf(w, "agent-runner: cannot mark run %s abandoned: %v\n", runID, err)
+	}
+}
+
+// abandonLiveRun cancels the live run. A run that has already begun
+// recording its own outcome keeps it: this waits for the runner to finish.
+// Otherwise the run is stopped: the runner is held before any later step,
+// and every active supervised agent step and shell command or script process
+// group is stopped. The runner records the abandoned outcome where it is
+// held, and this waits, up to timeout, for that record.
+func abandonLiveRun(run abandonableRun, coord liveRunCanceler, resultCh <-chan runner.WorkflowResult, timeout time.Duration, stderr io.Writer) error {
+	if !run.RequestAbandon() {
+		<-resultCh
+		return nil
+	}
+	if result := coord.StopForCancel(timeout, run.RecordAbandoned); result.TimedOut {
+		_, _ = fmt.Fprintf(stderr, "agent-runner: the active step did not shut down within %s and may still be running.\n", timeout)
+	}
+	select {
+	case <-run.Abandoned():
+		return run.AbandonErr()
+	case <-time.After(timeout):
+		return fmt.Errorf("the run did not stop within %s", timeout)
+	}
+}
+
 func terminalLiveTUIResult(rv *runview.Model, resultCh <-chan runner.WorkflowResult, projectDir, sessionDir string, opts liveTUIOptions) (liveTUIResult, bool) {
 	if rv.ResumeSessionID() != "" {
 		return liveTUIResult{}, false
@@ -1430,10 +1527,6 @@ func finalRunviewModel(final tea.Model, err error) (*runview.Model, error) {
 		return nil, fmt.Errorf("unexpected model type %T returned by tea.Program.Run", final)
 	}
 	return rv, nil
-}
-
-func execSelf(args ...string) int {
-	return execSelfWithEnv(nil, args...)
 }
 
 func execSelfWithEnv(extraEnv []string, args ...string) int {
@@ -1639,7 +1732,7 @@ func execRunnerResumeWithProfile(runID, projectDir, profile string) int {
 		args = append(args, runID)
 		return execSelfWithEnv([]string{liveRunImmediateAltScreenEnv + "=1"}, args...)
 	}
-	return execSelf(args...)
+	return execSelfWithEnv([]string{returnToRunListEnv + "=1"}, args...)
 }
 
 func launchDebugArgs(runID, sessionDir string) []string {

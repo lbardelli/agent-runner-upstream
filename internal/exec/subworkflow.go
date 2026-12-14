@@ -199,7 +199,7 @@ func executeChildSteps(
 			}
 		}
 
-		skip, skipErr := ShouldSkipStep(workflow.Steps[i].SkipIf, childCtx, workflow.Steps[i].ID)
+		skip, skipErr := ShouldSkipStep(workflow.Steps[i].SkipIf, childCtx, workflow.Steps[i].ID, runner)
 		if skipErr != nil {
 			childCtx.StepFailure = model.StepFailure{Kind: model.FailureStep}
 			RecordPreStartFailure(childCtx, &workflow.Steps[i], audit.BuildPrefix(nestingToAudit(childCtx), workflow.Steps[i].ID), skipErr)

@@ -30,14 +30,33 @@ func ConfigureAgentCommand(command *stdexec.Cmd, supervision AgentProcessSupervi
 	if command == nil || !supervision.ProcessGroup {
 		return nil
 	}
-	if command.SysProcAttr == nil {
-		command.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	command.SysProcAttr.Setpgid = true
+	ConfigureProcessGroup(command)
 	supervisor := &AgentGroupSupervisor{command: command, grace: terminationGrace(supervision)}
 	command.WaitDelay = supervisor.grace
 	command.Cancel = supervisor.cancel
 	return supervisor
+}
+
+// ConfigureProcessGroup starts command in a process group of its own, whose
+// ID is the started process's PID, so TerminateProcessGroup can stop the
+// command together with every descendant that stays in the group.
+func ConfigureProcessGroup(command *stdexec.Cmd) {
+	if command.SysProcAttr == nil {
+		command.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	command.SysProcAttr.Setpgid = true
+}
+
+// TerminateProcessGroup stops a process group started by
+// ConfigureProcessGroup the way a canceled agent invocation's group is
+// reaped: SIGTERM, then SIGKILL once the default termination grace has
+// passed. It returns once the group is gone, or ErrAgentGroupSurvived when the
+// group outlives the bounded wait after SIGKILL.
+func TerminateProcessGroup(processGroupID int) error {
+	if errors.Is(signalProcess(-processGroupID, syscall.SIGTERM), syscall.ESRCH) {
+		return nil
+	}
+	return forceGroupGone(processGroupID, time.Now().Add(terminationGrace(AgentProcessSupervision{})))
 }
 
 func (s *AgentGroupSupervisor) cancel() error {
@@ -86,6 +105,12 @@ func (s *AgentGroupSupervisor) ReapCanceled(ctx context.Context) error {
 		}
 		termDeadline = time.Now().Add(s.grace)
 	}
+	return forceGroupGone(processGroupID, termDeadline)
+}
+
+// forceGroupGone waits until termDeadline for a group that was sent SIGTERM to
+// exit, then sends SIGKILL and waits a bounded time for it to be gone.
+func forceGroupGone(processGroupID int, termDeadline time.Time) error {
 	if processGroupGoneBy(processGroupID, termDeadline) {
 		return nil
 	}

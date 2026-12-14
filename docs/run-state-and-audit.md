@@ -21,7 +21,7 @@ Important files:
 
 | File | Purpose |
 | --- | --- |
-| `state.json` | Resume state, exact workflow file, workflow hash, current step, session IDs, params, captures, nested progress, and completion flag. |
+| `state.json` | Resume state, exact workflow file, workflow hash, current step, session IDs, params, captures, nested progress, and completion and abandoned flags. |
 | `audit.log` | JSONL event log for the run. |
 | `run-metrics.json` | Versioned per-execution metrics, execution sessions, and run totals. |
 | `output/` | Per-step and per-agent-call output files used by the live run view and workflows. |
@@ -39,8 +39,25 @@ finalized, still opens its read-only inspection view, as described in the
 for reference. Status, inspection, audit, and retention treat a closed run like
 any other run.
 
-`agent-runner close <run-id>` is the supported way to close a run. A tool that
-cannot run the command may create the marker directly:
+Pressing `x` in the live run view, and confirming, cancels the run you are
+watching. Agent Runner stops the active step, including any running agent,
+shell command or script and their child processes (SIGTERM, then SIGKILL after
+the termination grace). No later step is evaluated or recorded, not even as
+skipped, and no `skip_if` shell condition starts. It then closes the run under
+its own lock, sets `abandoned: true` and `abandonedExecutionSessionId` (the
+execution that canceled it) in `state.json`, appends a top-level
+`run_end` with `outcome: "abandoned"` to `audit.log`, and returns to the run
+list, where the run is shown as abandoned. A run that had already begun
+recording its own outcome when you confirmed keeps that outcome. If the run
+cannot be closed or marked abandoned, nothing is recorded and the run stays
+resumable, unless it was already closed. If that execution's abandoned
+`run_end` cannot be written to `audit.log`, or `run-metrics.json` cannot record
+the session closed, the run is still abandoned, but Agent Runner exits with an
+error instead of returning to the list. For a missing `run_end` it prints
+`agent-runner close <session-dir>`, which adds it.
+
+`agent-runner close <run-id>` is the supported way to close a run that is not
+running. A tool that cannot run the command may create the marker directly:
 
 1. Take an exclusive `flock` on `<run dir>/lock` (create the file if needed).
    After locking, confirm the path still refers to the file you locked;
@@ -63,7 +80,7 @@ Audit events include:
 | Event | Meaning |
 | --- | --- |
 | `run_start` | A workflow run started. |
-| `run_end` | A workflow run ended. |
+| `run_end` | A workflow run ended. Its `outcome` is `success`, `failed`, `stopped`, or `abandoned` (canceled from the live run view). |
 | `step_start` | A step started. |
 | `step_end` | A step ended. |
 | `iteration_start` | A loop iteration started. |

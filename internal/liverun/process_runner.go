@@ -374,9 +374,11 @@ func (r *tuiProcessRunner) compositeWriterFor(scope outputScope, stream, ext str
 // persisting raw bytes to output files. Behaves identically to realProcessRunner
 // from the caller's perspective; ProcessResult is always populated.
 func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir string) (iexec.ProcessResult, error) {
-	r.coord.holdIfQuitting()
+	r.coord.holdIfQuitting(false)
+	// The command runs in a process group of its own, which is not the
+	// terminal's foreground group: it gets no terminal stdin, since reading
+	// the terminal would stop it, and the TUI owns the terminal anyway.
 	c := exec.Command("sh", "-c", cmd) // #nosec G204
-	c.Stdin = os.Stdin
 	if workdir != "" {
 		c.Dir = filepath.Clean(workdir) // #nosec G304
 	}
@@ -392,7 +394,10 @@ func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir stri
 	c.Stdout = stdoutW
 	c.Stderr = stderrW
 
-	err := c.Run()
+	err := r.coord.runSubprocess(c)
+	// A quit leaves the subprocess running and a cancel stops it; either way,
+	// park instead of reporting a result the runner would record.
+	r.coord.holdIfQuitting(false)
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -415,6 +420,33 @@ func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir stri
 	}, nil
 }
 
+// BeforeStep holds the workflow runner at a step boundary once the user has
+// quit or canceled the run.
+func (r *tuiProcessRunner) BeforeStep() {
+	r.coord.holdIfQuitting(false)
+}
+
+// RunCondition runs a skip_if shell condition with its output discarded. Like
+// a shell step, it shows the run view first, restoring the terminal an
+// interactive step left suspended, so the user can cancel while it runs; it
+// never starts once the user has quit or canceled the run, a cancel stops it
+// with its process group, and its result never reaches the runner after
+// either.
+func (r *tuiProcessRunner) RunCondition(cmd string) (int, error) {
+	r.coord.PrepareForStep(false)
+	c := exec.Command("sh", "-c", cmd) // #nosec G204 -- skip_if command comes from workflow YAML
+	err := r.coord.runSubprocess(c)
+	r.coord.holdIfQuitting(false)
+	if err == nil {
+		return 0, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), nil
+	}
+	return -1, err
+}
+
 // RunAgent runs an agent CLI process, streaming output to the TUI and persisting
 // raw bytes to output files. Interactive steps bypass this path entirely and
 // hand the user's terminal directly to the agent CLI.
@@ -422,11 +454,11 @@ func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir stri
 // Supervised invocations (own process group) are registered with the
 // coordinator so a live-run quit can cancel them; see StopForQuit.
 func (r *tuiProcessRunner) RunAgent(options *iexec.AgentProcessOptions) (iexec.ProcessResult, error) {
-	r.coord.holdIfQuitting()
 	ctx := options.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	r.coord.holdIfQuitting(iexec.IsAgentCallWorker(ctx))
 	if !options.Supervision.ProcessGroup {
 		return r.runAgentCommand(ctx, options, nil)
 	}
@@ -526,7 +558,7 @@ func (r *tuiProcessRunner) RunScriptWithEnv(path string, stdin []byte, captureSt
 }
 
 func (r *tuiProcessRunner) runScript(path string, stdin []byte, captureStdout bool, workdir string, environment []string) (iexec.ProcessResult, error) {
-	r.coord.holdIfQuitting()
+	r.coord.holdIfQuitting(false)
 	defer func() {
 		r.mu.Lock()
 		r.cancelDelayedStepLocked()
@@ -550,7 +582,10 @@ func (r *tuiProcessRunner) runScript(path string, stdin []byte, captureStdout bo
 	c.Stdout = stdoutW
 	c.Stderr = stderrW
 
-	err := c.Run()
+	err := r.coord.runSubprocess(c)
+	// A quit leaves the subprocess running and a cancel stops it; either way,
+	// park instead of reporting a result the runner would record.
+	r.coord.holdIfQuitting(false)
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError

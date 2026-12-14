@@ -147,7 +147,7 @@ func executeGroupStep(
 	}
 	for i := 0; i < len(steps); i++ {
 		// Members honour skip_if exactly as loop bodies and sub-workflow steps do.
-		skip, skipErr := ShouldSkipStep(steps[i].SkipIf, ctx, steps[i].ID)
+		skip, skipErr := ShouldSkipStep(steps[i].SkipIf, ctx, steps[i].ID, runner)
 		if skipErr != nil {
 			ctx.StepFailure = model.StepFailure{Kind: model.FailureStep}
 			RecordPreStartFailure(ctx, &steps[i], audit.BuildPrefix(nestingToAudit(ctx), steps[i].ID), skipErr)

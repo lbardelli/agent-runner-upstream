@@ -1067,7 +1067,7 @@ steps:
 	if err := stateio.WriteState(&state, dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := runlock.Close(dir); err != nil {
+	if err := runlock.Close(dir, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1173,7 +1173,7 @@ func TestResumeRefusesClosedRun(t *testing.T) {
 
 	t.Run("closed before resume", func(t *testing.T) {
 		session := newRun(t)
-		if err := runlock.Close(session); err != nil {
+		if err := runlock.Close(session, nil); err != nil {
 			t.Fatal(err)
 		}
 		result, process, err := resume(session, nil)
@@ -1197,7 +1197,7 @@ func TestResumeRefusesClosedRun(t *testing.T) {
 		if err := stateio.WriteState(&state, session); err != nil {
 			t.Fatal(err)
 		}
-		if err := runlock.Close(session); err != nil {
+		if err := runlock.Close(session, nil); err != nil {
 			t.Fatal(err)
 		}
 		_, err = PrepareResume(filepath.Join(session, "state.json"), &Options{
@@ -1210,7 +1210,7 @@ func TestResumeRefusesClosedRun(t *testing.T) {
 	t.Run("closed after the first check, before the lock", func(t *testing.T) {
 		session := newRun(t)
 		result, process, err := resume(session, func() {
-			if err := runlock.Close(session); err != nil {
+			if err := runlock.Close(session, nil); err != nil {
 				t.Fatal(err)
 			}
 		})

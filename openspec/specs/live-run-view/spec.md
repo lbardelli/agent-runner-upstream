@@ -253,7 +253,7 @@ While the workflow is running, pressing `q` or Escape at the top level SHALL pro
 
 When a supervised agent invocation (a headless agent CLI running in its own process group) is active, the confirmation prompt SHALL state that quitting stops the active agent step and that the run can be resumed. Confirming, or pressing Ctrl+C, SHALL cancel every active supervised agent invocation and wait, within a bound, for its process group to shut down (SIGTERM, then SIGKILL after the termination grace) before the app exits. The canceled step SHALL NOT record a result, so the run's persisted state is left as it was mid-step and the run remains resumable with `agent-runner --resume`. No later step, agent invocation, or subprocess SHALL start after the quit.
 
-When no supervised agent invocation is active, the confirmation prompt SHALL state that any active subprocess is not stopped and keeps running in the background. Confirming, or pressing Ctrl+C, SHALL exit the app without killing a running shell command or script; it is orphaned. Interactive terminal handoff and terminal hangup are outside this quit behavior. After the workflow has finished, `q` and `Ctrl+C` SHALL exit the app immediately without confirmation; Escape at the top level SHALL follow the run-view exit behavior specified by the `view-run` capability. The confirmation does not fire while the TUI is suspended for an interactive agent step, because during that window keystrokes are received by the agent, not the TUI.
+When no supervised agent invocation is active, the confirmation prompt SHALL state that any active subprocess is not stopped and keeps running in the background. Confirming, or pressing Ctrl+C, SHALL exit the app without killing a running shell command or script; it is orphaned, and its result SHALL NOT be recorded when it finishes. Interactive terminal handoff and terminal hangup are outside this quit behavior. After the workflow has finished, `q` and `Ctrl+C` SHALL exit the app immediately without confirmation; Escape at the top level SHALL follow the run-view exit behavior specified by the `view-run` capability. The confirmation does not fire while the TUI is suspended for an interactive agent step, because during that window keystrokes are received by the agent, not the TUI.
 
 #### Scenario: Confirmation requested on q mid-run
 - **WHEN** the user presses `q` while the workflow is running and the TUI is not suspended for an interactive step
@@ -298,6 +298,46 @@ When no supervised agent invocation is active, the confirmation prompt SHALL sta
 #### Scenario: Escape after completion follows run-view exit behavior
 - **WHEN** the workflow has finished and the user presses Escape at the top level
 - **THEN** the view follows the top-level Escape behavior specified by the `view-run` capability
+
+### Requirement: Cancel during live run
+
+While the workflow is running, pressing `x` in the live run view SHALL prompt the user for confirmation before canceling the run, and the help bar SHALL show `x cancel run`. When a focused UI step form consumes `x`, the form SHALL receive it and the hint SHALL be hidden. Declining SHALL dismiss the prompt and leave the workflow running. The prompt SHALL state that the active step is stopped, including any agent, command, or script it is running, and that the run is marked abandoned and cannot be resumed.
+
+The live run view SHALL launch each non-interactive shell command, script and `skip_if` shell condition in a process group of its own, without the terminal as its stdin, and SHALL show the run view while it runs, restoring the terminal an interactive step left suspended, so `x` is available. Confirming the cancel SHALL hold the runner at the next step boundary, in any scope, so no later step is evaluated or recorded (not even as skipped) and no later agent invocation or subprocess starts, including a `skip_if` shell condition, and SHALL stop every active supervised agent invocation and every active shell command or script process group: SIGTERM, then SIGKILL after the termination grace, within a bound. If that cleanup does not finish within the bound, the app SHALL report that the active step may still be running. The stopped step records no result.
+
+The runner SHALL record exactly one terminal outcome. A run that has already begun recording its own outcome when the cancel is confirmed SHALL keep it, and the app SHALL wait for it before returning to the run list. Otherwise the run ends abandoned, even if its steps finish before the runner is held: while the runner still holds the run lock, and only once it can record nothing else, it SHALL write the closed marker so `--resume` refuses the run, set `abandoned: true` in `state.json`, emit a top-level `run_end` event with `outcome: "abandoned"` and `completed: false` through the run's audit and metrics pipeline, so it carries the execution session identity and closes the session in `run-metrics.json`, and release the lock. If `audit.log` does not then hold that `run_end`, or `run-metrics.json` does not record the session closed as abandoned, the app SHALL report it and exit non-zero instead of returning to the run list; for a missing `run_end` it SHALL print an `agent-runner close` command naming the run's session directory, which adds it. Otherwise the app SHALL then return to the run list, without first-run setup, instead of exiting. After the workflow has finished, or outside the live run view, `x` SHALL do nothing and the hint and legend entry SHALL be hidden.
+
+A confirmed quit is unchanged by this requirement: it stops only supervised agent invocations and leaves a shell command or script running.
+
+The run list SHALL show an abandoned run as abandoned, not as an inactive run that can be resumed, and the run view SHALL show its status as `abandoned` without a resume action.
+
+#### Scenario: Confirmation requested on x mid-run
+- **WHEN** the user presses `x` while the workflow is running and the TUI is not suspended for an interactive step
+- **THEN** a confirmation prompt states that the run will be marked abandoned and cannot be resumed; the workflow continues while the prompt is open
+
+#### Scenario: Confirmed cancel abandons the run and returns to the run list
+- **WHEN** the user confirms the cancel while a supervised agent invocation is active
+- **THEN** the invocation is stopped, the run is closed, `state.json` records `abandoned: true`, `audit.log` ends with a top-level `run_end` whose outcome is `abandoned`, and the run list opens
+
+#### Scenario: Confirmed cancel stops a running script and its child
+- **WHEN** the user confirms the cancel while a script step with a child process is running
+- **THEN** the script and its child are stopped, no later step runs, the run is recorded as abandoned, and the run list opens
+
+#### Scenario: Run finishing while the cancel is confirmed
+- **WHEN** the runner has begun recording the run's own outcome when the user confirms the cancel
+- **THEN** the run keeps that outcome, with a single top-level `run_end`, and the run list opens
+
+#### Scenario: Cancel declined keeps running
+- **WHEN** the user declines the cancel
+- **THEN** the prompt is dismissed and the workflow continues uninterrupted
+
+#### Scenario: Workflow finishes before the cancel takes effect
+- **WHEN** the workflow finishes while the cancel prompt is open
+- **THEN** the prompt closes, and the run keeps its own outcome
+
+#### Scenario: Abandoned run in the run list
+- **WHEN** the user opens the run list after canceling a run
+- **THEN** the run is shown as abandoned and offers no resume action
 
 ### Requirement: UI steps render inside the live-run-view chrome
 

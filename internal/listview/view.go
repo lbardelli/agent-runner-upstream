@@ -456,6 +456,8 @@ func (m *Model) renderStatusIcon(r *runs.RunInfo) string {
 		return tuistyle.BlinkHidden("●")
 	case runs.StatusInactive:
 		return statusInactive.Render("○")
+	case runs.StatusAbandoned:
+		return statusInactive.Render("✗")
 	case runs.StatusCompleted:
 		if r.WarningCount > 0 {
 			return tuistyle.StatusInactive.Render("!")
