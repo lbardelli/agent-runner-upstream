@@ -236,7 +236,9 @@ func TestExecuteUIStepEmitsAuditEvents(t *testing.T) {
 	recorder := &mockAuditLogger{}
 	ctx := model.NewRootContext(&model.RootContextOptions{WorkflowFile: "workflow.yaml"})
 	ctx.AuditLogger = recorder
+	var requestPrefix string
 	ctx.UIStepHandler = func(req *model.UIStepRequest) (model.UIStepResult, error) {
+		requestPrefix = req.StepPrefix
 		return model.UIStepResult{Outcome: "continue"}, nil
 	}
 
@@ -257,6 +259,10 @@ func TestExecuteUIStepEmitsAuditEvents(t *testing.T) {
 	start := findAuditEvent(recorder.events, audit.EventStepStart)
 	if start == nil || start.Prefix != "[pick]" {
 		t.Fatalf("expected pick step_start, got %+v", recorder.events)
+	}
+	// The run view locates the pending form's step by this prefix.
+	if requestPrefix != start.Prefix {
+		t.Fatalf("UI request prefix = %q, want the step_start prefix %q", requestPrefix, start.Prefix)
 	}
 	end := findAuditEvent(recorder.events, audit.EventStepEnd)
 	if end == nil || end.Prefix != "[pick]" || end.Data["outcome"] != "success" {

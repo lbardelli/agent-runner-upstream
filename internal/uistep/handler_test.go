@@ -1,10 +1,13 @@
 package uistep
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 
 	"github.com/codagent/agent-runner/internal/model"
 	"github.com/codagent/agent-runner/internal/tuistyle"
@@ -20,12 +23,104 @@ func TestUIModelRendersInputsAndActionsTogether(t *testing.T) {
 			t.Fatalf("View() missing %q:\n%s", want, view)
 		}
 	}
-	if strings.Contains(view, "Continue") {
-		t.Fatalf("simple picker should not render a Continue button:\n%s", view)
+	if !strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("single-input form should render its Continue button:\n%s", view)
 	}
 	if strings.Contains(view, "Option") || strings.Contains(view, "Select") {
 		t.Fatalf("View() should not render keyboard hints inline:\n%s", view)
 	}
+}
+
+func TestUIModelHighlightsFocusedOptionAndButton(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	for _, dark := range []bool{true, false} {
+		lipgloss.SetHasDarkBackground(dark)
+		m := newModel(cancelableAdapterRequest())
+
+		view := m.View()
+		if line := lineContaining(t, view, "claude"); !hasBackground(line) {
+			t.Fatalf("dark=%v: focused option should carry a background highlight, got %q", dark, line)
+		}
+		if line := lineContaining(t, view, "codex"); hasBackground(line) {
+			t.Fatalf("dark=%v: unfocused option should not carry a background, got %q", dark, line)
+		}
+		if seg := segmentContaining(t, view, "Continue"); hasBackground(seg) {
+			t.Fatalf("dark=%v: unfocused button should not carry a background, got %q", dark, seg)
+		}
+
+		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		view = next.(*uiModel).View()
+		if seg := segmentContaining(t, view, "Continue"); !hasBackground(seg) {
+			t.Fatalf("dark=%v: focused button should carry a background highlight, got %q", dark, seg)
+		}
+		if seg := segmentContaining(t, view, "Cancel"); hasBackground(seg) {
+			t.Fatalf("dark=%v: unfocused button should not carry a background, got %q", dark, seg)
+		}
+		if line := lineContaining(t, view, "claude"); hasBackground(line) {
+			t.Fatalf("dark=%v: option should lose its highlight when focus leaves the input, got %q", dark, line)
+		}
+	}
+}
+
+func TestUIModelSingleInputFormTabFocusesContinue(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	m := newModel(adapterRequest())
+	if got := strings.Join(m.HelpParts(), " "); !strings.Contains(got, "tab focus") {
+		t.Fatalf("single-input form should offer tab focus, got %q", got)
+	}
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = next.(*uiModel)
+	if seg := segmentContaining(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("tab should focus the Continue button, got %q", seg)
+	}
+
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(*uiModel)
+	if cmd == nil || m.Result().Outcome != "continue" || m.Result().Inputs["cli"] != "claude" {
+		t.Fatalf("enter on Continue should submit continue with claude, got %+v", m.Result())
+	}
+}
+
+// hasBackground reports whether s contains an SGR sequence that sets a
+// background color.
+func hasBackground(s string) bool {
+	return backgroundSGR.MatchString(s)
+}
+
+var backgroundSGR = regexp.MustCompile(`\x1b\[(?:\d+;)*48;`)
+
+// lineContaining returns the rendered line showing text, failing the test
+// when text is not on screen.
+func lineContaining(t *testing.T, view, text string) string {
+	t.Helper()
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(tuistyle.Sanitize(line), text) {
+			return line
+		}
+	}
+	t.Fatalf("%q is not rendered:\n%s", text, tuistyle.Sanitize(view))
+	return ""
+}
+
+// segmentContaining returns the styled run that renders text: from the last
+// SGR sequence before it through the end of text.
+func segmentContaining(t *testing.T, view, text string) string {
+	t.Helper()
+	line := lineContaining(t, view, text)
+	idx := strings.Index(line, text)
+	if idx < 0 {
+		t.Fatalf("%q is split by styling in line %q", text, line)
+	}
+	start := strings.LastIndex(line[:idx], "\x1b[")
+	if start < 0 {
+		start = 0
+	}
+	return line[start : idx+len(text)]
 }
 
 func TestNewHandlerNilRequestReturnsError(t *testing.T) {
@@ -52,6 +147,46 @@ func TestUIModelArrowKeysKeepInputFocusedAndTabFocusesAction(t *testing.T) {
 	view = tuistyle.Sanitize(m.View())
 	if !strings.Contains(view, "[ Continue ]") {
 		t.Fatalf("focused action should render as a button, got:\n%s", view)
+	}
+}
+
+func TestUIModelWrapsButtonRowBetweenButtons(t *testing.T) {
+	m := newModel(cancelableAdapterRequest())
+	m.SetWidth(20)
+
+	view := tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "[ Continue ]\n[ Cancel ]") {
+		t.Fatalf("a row wider than the form should wrap between buttons, got:\n%s", view)
+	}
+
+	m.SetWidth(80)
+	view = tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "[ Continue ]  [ Cancel ]") {
+		t.Fatalf("a row that fits should stay on one line, got:\n%s", view)
+	}
+}
+
+func TestUIModelKeepsEachButtonLabelOnOneLine(t *testing.T) {
+	m := newModel(&model.UIStepRequest{
+		StepID: "save",
+		Title:  "Save",
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Save\nand   exit", Outcome: "save"},
+			{Label: "A:  Save   now", Outcome: "save_now"},
+			{Label: "A label much wider than twenty columns", Outcome: "long"},
+		},
+	})
+
+	view := tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "[ Continue ]  [ Save and   exit ]  [ A:  Save   now ]") {
+		t.Fatalf("labels should render as authored, with line breaks as spaces, got:\n%s", view)
+	}
+
+	m.SetWidth(20)
+	view = tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "\n[ A label much wider than twenty columns ]\n") {
+		t.Fatalf("a button wider than the form should take a row of its own, got:\n%s", view)
 	}
 }
 
@@ -206,6 +341,52 @@ func TestUIModelEnterOnSimplePickerSubmitsImmediately(t *testing.T) {
 	if got := m.result.Inputs["cli"]; got != "codex" {
 		t.Fatalf("input cli = %q, want codex", got)
 	}
+}
+
+// The live-run view embeds the form's styled output as is, so the form is
+// the only place escape sequences and control characters in workflow text
+// are removed.
+func TestUIModelStripsControlSequencesFromRequestText(t *testing.T) {
+	// With no color profile, the form emits no styling of its own, so any
+	// escape sequence in the output came from the request.
+	previous := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.Ascii)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previous) })
+
+	const injected = "\x1b[31m\x1b[2J\x1b]0;pwned\x07\u009b1m\a\r"
+	m := newModel(&model.UIStepRequest{
+		StepID: "pick-cli",
+		Title:  "Title" + injected,
+		Body:   "Body" + injected,
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "Prompt" + injected,
+			Options: []string{"First" + injected, "Second" + injected},
+		}},
+		Actions: []model.UIAction{
+			{Label: "Go" + injected, Outcome: "continue"},
+			{Label: "Stop" + injected, Outcome: "cancel"},
+		},
+	})
+
+	for name, view := range map[string]string{"option focused": m.View(), "action focused": focusAction(m)} {
+		for _, want := range []string{"Title", "Body", "Prompt", "First", "Second", "Go", "Stop"} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("%s: form lost %q:\n%q", name, want, view)
+			}
+		}
+		for _, r := range view {
+			if r != '\n' && (r < 0x20 || (r >= 0x7f && r <= 0x9f)) {
+				t.Fatalf("%s: form passed control character %U through from the request:\n%q", name, r, view)
+			}
+		}
+	}
+}
+
+func focusAction(m *uiModel) string {
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	return next.(*uiModel).View()
 }
 
 func adapterRequest() *model.UIStepRequest {

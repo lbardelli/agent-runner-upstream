@@ -170,9 +170,6 @@ func (m *Model) HelpParts() []string {
 }
 
 func (m *Model) elementCount() int {
-	if m.isSimplePicker() {
-		return len(m.req.Inputs)
-	}
 	return len(m.req.Inputs) + len(m.req.Actions)
 }
 
@@ -232,30 +229,29 @@ func (m *Model) moveHorizontalFocus(delta int) {
 	m.moveActionFocus(delta)
 }
 
-func (m *Model) handleEnter() (tea.Model, tea.Cmd) {
+// EnterAction reports which action Enter fires in the current state. Enter
+// on an input moves focus instead, except in a single-input form, where it
+// fires the form's only action.
+func (m *Model) EnterAction() (int, bool) {
 	if _, ok := m.focusedInputIndex(); ok {
-		if m.isSimplePicker() {
-			m.result = model.UIStepResult{
-				Outcome: m.req.Actions[0].Outcome,
-				Inputs:  m.selectedInputs(),
-			}
-			m.done = true
-			return m, tea.Quit
+		return 0, m.isSimplePicker()
+	}
+	return m.focusedActionIndex()
+}
+
+func (m *Model) handleEnter() (tea.Model, tea.Cmd) {
+	if idx, ok := m.EnterAction(); ok {
+		m.result = model.UIStepResult{
+			Outcome: m.req.Actions[idx].Outcome,
+			Inputs:  m.selectedInputs(),
 		}
+		m.done = true
+		return m, tea.Quit
+	}
+	if _, ok := m.focusedInputIndex(); ok {
 		m.moveFocus(1)
-		return m, nil
 	}
-	idx, ok := m.focusedActionIndex()
-	if !ok {
-		return m, nil
-	}
-	action := m.req.Actions[idx]
-	m.result = model.UIStepResult{
-		Outcome: action.Outcome,
-		Inputs:  m.selectedInputs(),
-	}
-	m.done = true
-	return m, tea.Quit
+	return m, nil
 }
 
 func (m *Model) selectedInputs() map[string]string {
@@ -271,13 +267,28 @@ func (m *Model) selectedInputs() map[string]string {
 }
 
 func (m *Model) View() string {
+	view, _ := m.Render()
+	return view
+}
+
+// Layout locates the form's controls by line of its rendered text, so a
+// scrolling host can keep them on screen.
+type Layout struct {
+	// FocusedLine is the line of the focused option or button.
+	FocusedLine int
+	// ActionLines holds the line of each action's button.
+	ActionLines []int
+}
+
+// Render returns the form text and where its controls are.
+func (m *Model) Render() (view string, layout Layout) {
 	var b strings.Builder
 	contentWidth := m.width
 	if contentWidth <= 0 {
 		contentWidth = 80
 	}
 
-	b.WriteString(titleStyle.Render(m.req.Title))
+	b.WriteString(titleStyle.Render(tuistyle.Sanitize(m.req.Title)))
 	b.WriteString("\n\n")
 
 	if m.req.Body != "" {
@@ -286,11 +297,13 @@ func (m *Model) View() string {
 	}
 
 	for idx, input := range m.req.Inputs {
-		fmt.Fprintf(&b, "%s:\n", inputPromptStyle.Render(input.Prompt))
+		fmt.Fprintf(&b, "%s:\n", inputPromptStyle.Render(tuistyle.Sanitize(input.Prompt)))
 		for i, opt := range input.Options {
+			opt = tuistyle.Sanitize(opt)
 			switch {
 			case idx == m.focus && i == m.selections[idx]:
-				fmt.Fprintf(&b, "  %s %s\n", tuistyle.FocusedSelectorPrefix, opt)
+				layout.FocusedLine = strings.Count(b.String(), "\n")
+				fmt.Fprintf(&b, "  %s\n", tuistyle.FocusedOptionRow.Render(tuistyle.FocusedSelectorPrefix+" "+opt))
 			case i == m.selections[idx]:
 				fmt.Fprintf(&b, "  %s %s\n", tuistyle.SelectedSelectorPrefix, opt)
 			default:
@@ -300,18 +313,55 @@ func (m *Model) View() string {
 		b.WriteString("\n")
 	}
 
-	if !m.isSimplePicker() {
-		labels := make([]string, len(m.req.Actions))
-		for i, action := range m.req.Actions {
-			labels[i] = action.Label
-		}
-		b.WriteString(tuistyle.RenderButtonRow(labels, m.focus-len(m.req.Inputs), 0))
-
-		if len(m.req.Actions) > 0 {
-			b.WriteString("\n")
-		}
+	labels := make([]string, len(m.req.Actions))
+	for i, action := range m.req.Actions {
+		// A button always renders on one line, so line breaks in a label
+		// become spaces; the rest of the label renders as authored.
+		labels[i] = strings.ReplaceAll(tuistyle.Sanitize(action.Label), "\n", " ")
 	}
-	return b.String()
+	layout.ActionLines = make([]int, len(labels))
+	focusedAction, actionFocused := m.focusedActionIndex()
+	line := strings.Count(b.String(), "\n")
+	for _, row := range buttonRows(labels, contentWidth) {
+		for i := range row.labels {
+			layout.ActionLines[row.first+i] = line
+		}
+		focused := -1
+		if actionFocused && focusedAction >= row.first && focusedAction < row.first+len(row.labels) {
+			focused = focusedAction - row.first
+			layout.FocusedLine = line
+		}
+		b.WriteString(tuistyle.RenderButtonRow(row.labels, focused, 0))
+		b.WriteString("\n")
+		line++
+	}
+	return b.String(), layout
+}
+
+type buttonRow struct {
+	first  int
+	labels []string
+}
+
+// buttonRows splits the action buttons into rows that fit width, breaking
+// between buttons so that no button is split across lines. A button wider
+// than width gets a row of its own. Widths are measured like the live-run
+// pane measures them, so a row that fits here is never re-wrapped there.
+func buttonRows(labels []string, width int) []buttonRow {
+	var rows []buttonRow
+	rowWidth := 0
+	for i, label := range labels {
+		w := lipgloss.Width("[ " + label + " ]")
+		if len(rows) > 0 && rowWidth+2+w <= width {
+			last := &rows[len(rows)-1]
+			last.labels = append(last.labels, label)
+			rowWidth += 2 + w
+			continue
+		}
+		rows = append(rows, buttonRow{first: i, labels: []string{label}})
+		rowWidth = w
+	}
+	return rows
 }
 
 func renderBody(text string, width int) string {

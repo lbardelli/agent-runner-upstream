@@ -2,10 +2,12 @@ package runview
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/codagent/agent-runner/internal/exec"
 	"github.com/codagent/agent-runner/internal/model"
 	"github.com/codagent/agent-runner/internal/tuistyle"
@@ -37,6 +39,10 @@ type detailSection struct {
 	kind  detailRailKind
 	body  string
 	copy  string
+	// styled marks a body that is already rendered for the terminal, such as
+	// the live UI-step form. Its ANSI styling is kept so focus highlights
+	// stay visible.
+	styled bool
 }
 
 type detailBuildOptions struct {
@@ -698,7 +704,11 @@ func (doc detailDocument) renderScreen() []string {
 		}
 		style := detailRailStyle(section.kind)
 		lines = append(lines, style.Render("▎ "+tuistyle.Sanitize(section.label)))
-		for _, line := range wrappedPlainLines(section.body, doc.width-3) {
+		bodyLines := wrappedPlainLines(section.body, doc.width-3)
+		if section.styled {
+			bodyLines = wrappedStyledLines(section.body, doc.width-3)
+		}
+		for _, line := range bodyLines {
 			lines = append(lines, style.Render("▎ ")+tuistyle.NormalStyle.Render(line))
 		}
 	}
@@ -731,6 +741,49 @@ func detailRailStyle(kind detailRailKind) lipgloss.Style {
 	default:
 		return lipgloss.NewStyle().Foreground(tuistyle.SuccessGreen)
 	}
+}
+
+// wrappedStyledLines wraps pre-rendered lines to the width while keeping
+// their ANSI styling, so focus highlights survive a narrow pane.
+func wrappedStyledLines(text string, width int) []string {
+	if width < 1 {
+		width = 1
+	}
+	var lines []string
+	for _, line := range strings.Split(text, "\n") {
+		if lipgloss.Width(line) <= width {
+			lines = append(lines, line)
+			continue
+		}
+		// Wrap can keep a trailing hyphen one column past the limit, so
+		// hard-wrap its result to guarantee every line fits.
+		wrapped := ansi.Hardwrap(ansi.Wrap(line, width, ""), width, true)
+		lines = append(lines, carrySGR(strings.Split(wrapped, "\n"))...)
+	}
+	return lines
+}
+
+var sgrPattern = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
+
+// carrySGR makes each wrapped line self-contained: styling still open at the
+// end of a line is closed there and reopened at the start of the next one.
+func carrySGR(lines []string) []string {
+	var active string
+	for i, line := range lines {
+		line = active + line
+		for _, sgr := range sgrPattern.FindAllString(lines[i], -1) {
+			if sgr == "\x1b[m" || sgr == "\x1b[0m" {
+				active = ""
+				continue
+			}
+			active += sgr
+		}
+		if active != "" {
+			line += "\x1b[0m"
+		}
+		lines[i] = line
+	}
+	return lines
 }
 
 func wrappedPlainLines(text string, width int) []string {

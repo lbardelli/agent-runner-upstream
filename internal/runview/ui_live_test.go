@@ -2,13 +2,18 @@ package runview
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 
 	iexec "github.com/codagent/agent-runner/internal/exec"
 	"github.com/codagent/agent-runner/internal/liverun"
@@ -290,6 +295,68 @@ func TestLiveUIRequestPreservesPausedSelectionUntilJumpToLive(t *testing.T) {
 	}
 	if len(m.path) != 2 || m.path[1] != setup {
 		t.Fatalf("pending UI changed manual scope: %#v", m.path)
+	}
+}
+
+func TestLiveUIRequestWithoutAuditCanOnlySubmitOnItsStep(t *testing.T) {
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	other := &StepNode{ID: "prepare", Type: NodeShell, Status: StatusPending, Parent: root}
+	pick := &StepNode{ID: "confirm", Type: NodeUI, Status: StatusPending, Parent: root}
+	root.Children = []*StepNode{other, pick}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.sessionDir = t.TempDir()
+	m.altScreen = true
+	m.running = true
+	m.setSelected(other)
+
+	// Production sends no step-state message for a UI step, so the request
+	// alone must locate the form's step.
+	reply := make(chan model.UIStepResult, 1)
+	m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID:     pick.ID,
+			StepPrefix: "[confirm]",
+			Title:      "Confirm",
+			Actions:    []model.UIAction{{Label: "Continue", Outcome: "continue"}},
+		},
+		Reply: reply,
+	})
+
+	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("paused selection should show the other step, got:\n%s", view)
+	}
+	enter := tea.KeyMsg{Type: tea.KeyEnter}
+	m.Update(enter)
+	select {
+	case got := <-reply:
+		t.Fatalf("enter submitted an unrendered form: %+v", got)
+	default:
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("jumping to the active step should show Continue, got:\n%s", view)
+	}
+	summary := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}}
+	m.Update(summary)
+	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("summary should cover the form, got:\n%s", view)
+	}
+	m.Update(enter)
+	select {
+	case got := <-reply:
+		t.Fatalf("enter submitted a form covered by the summary: %+v", got)
+	default:
+	}
+	m.Update(summary)
+	m.Update(enter)
+	select {
+	case got := <-reply:
+		if got.Outcome != "continue" {
+			t.Fatalf("outcome = %q, want continue", got.Outcome)
+		}
+	default:
+		t.Fatal("enter should submit once Continue is visible")
 	}
 }
 
@@ -606,6 +673,584 @@ func TestLiveUIRequestCtrlCExitsImmediately(t *testing.T) {
 	default:
 	}
 }
+
+func TestLiveUIRequestKeepsFocusedButtonHighlight(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Stop", Outcome: "stop"},
+		},
+	})
+
+	view := m.View()
+	if seg := styledSegment(t, view, "Continue"); !hasBackground(seg) {
+		t.Fatalf("embedded form should keep the focused button highlight, got %q", seg)
+	}
+	if seg := styledSegment(t, view, "Stop"); hasBackground(seg) {
+		t.Fatalf("unfocused button should not carry a background, got %q", seg)
+	}
+}
+
+func TestLiveUIRequestKeepsFocusHighlightWhenNarrowPaneWraps(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "CLI",
+			Options: []string{"claude with a very long name", "codex"},
+		}},
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Stop", Outcome: "stop"},
+		},
+	})
+	// A 23-column detail pane leaves 20 columns for the form body, so both
+	// the focused option and the button row must wrap.
+	const paneWidth = 23
+
+	view := strings.Join(m.liveUIDetailLines(paneWidth), "\n")
+	for _, word := range []string{"claude", "name"} {
+		if seg := styledSegment(t, view, word); !hasBackground(seg) {
+			t.Fatalf("wrapped focused option should keep its highlight on %q, got %q\n%s", word, seg, tuistyle.Sanitize(view))
+		}
+	}
+	if seg := styledSegment(t, view, "codex"); hasBackground(seg) {
+		t.Fatalf("unfocused option should not carry a background, got %q", seg)
+	}
+
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = updated.(*Model)
+	view = strings.Join(m.liveUIDetailLines(paneWidth), "\n")
+	assertFormFitsPane(t, view, paneWidth)
+	if seg := styledSegment(t, view, "Continue"); !hasBackground(seg) {
+		t.Fatalf("wrapped focused button should keep its highlight, got %q\n%s", seg, tuistyle.Sanitize(view))
+	}
+	if seg := styledSegment(t, view, "Stop"); hasBackground(seg) {
+		t.Fatalf("unfocused button should not carry a background, got %q", seg)
+	}
+	if seg := styledSegment(t, view, "name"); hasBackground(seg) {
+		t.Fatalf("highlight should not leak past the option once focus moves, got %q", seg)
+	}
+}
+
+func TestLiveUIRequestKeepsHighlightOnHyphenatedLabelInNarrowPane(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID:  "intro-ui",
+		Title:   "Intro",
+		Actions: []model.UIAction{{Label: "12345678901234567-x", Outcome: "continue"}},
+	})
+	const paneWidth = 22
+
+	view := strings.Join(m.liveUIDetailLines(paneWidth), "\n")
+	assertFormFitsPane(t, view, paneWidth)
+	for _, part := range []string{"12345678901234567", "-x"} {
+		if seg := styledSegment(t, view, part); !hasBackground(seg) {
+			t.Fatalf("wrapped hyphenated label should keep its highlight on %q, got %q\n%s", part, seg, tuistyle.Sanitize(view))
+		}
+	}
+}
+
+// The screen lines that scrolling and the Enter check use for a form line
+// must be the lines that actually show it, including in panes narrower than
+// the detail document's minimum width.
+func TestLiveUIDetailMapsFormLinesToRenderedLines(t *testing.T) {
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "CLI",
+			Options: []string{"claude", "codex"},
+		}},
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Stop", Outcome: "stop"},
+		},
+	})
+	noSpace := strings.NewReplacer(" ", "")
+	for _, paneWidth := range []int{8, 23} {
+		lines, _, span := m.liveUIDetail(paneWidth)
+		if span == nil {
+			t.Fatalf("pane %d: form is not rendered", paneWidth)
+		}
+		form, _ := m.liveUI.Render()
+		for i, formLine := range strings.Split(form, "\n") {
+			start, end := span(i)
+			var shown strings.Builder
+			for _, line := range lines[start : end+1] {
+				shown.WriteString(strings.TrimPrefix(tuistyle.Sanitize(line), "▎ "))
+			}
+			if got, want := noSpace.Replace(shown.String()), noSpace.Replace(tuistyle.Sanitize(formLine)); got != want {
+				t.Fatalf("pane %d: form line %d maps to screen lines %d-%d showing %q, want %q", paneWidth, i, start, end, got, want)
+			}
+		}
+	}
+}
+
+func TestLiveUIRequestScrollsFocusedControlIntoView(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Body:   strings.Repeat("A long explanation that fills the pane. ", 40),
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "CLI",
+			Options: append(append([]string{"claude"}, fillerOptions(14)...), "codex"),
+		}},
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Stop", Outcome: "stop"},
+		},
+	})
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
+	m = updated.(*Model)
+	m.followActive = true
+	m.followTail = true
+
+	steps := []struct {
+		key     tea.KeyMsg
+		focused string
+	}{
+		{tea.KeyMsg{Type: tea.KeyTab}, "Continue"},
+		{tea.KeyMsg{Type: tea.KeyRight}, "Stop"},
+		{tea.KeyMsg{Type: tea.KeyShiftTab}, "Continue"},
+		{tea.KeyMsg{Type: tea.KeyShiftTab}, "claude"},
+	}
+	for _, step := range steps {
+		updated, _ = m.Update(step.key)
+		m = updated.(*Model)
+		if seg := styledSegment(t, m.View(), step.focused); !hasBackground(seg) {
+			t.Fatalf("after %s, focused %q should be on screen with its highlight, got %q", step.key, step.focused, seg)
+		}
+	}
+	// Bringing claude back into view scrolled up, which is not the user
+	// scrolling: the workflow must keep following.
+	if !m.followActive || !m.followTail {
+		t.Fatalf("form focus scrolling changed follow state: active=%v tail=%v", m.followActive, m.followTail)
+	}
+
+	// Scroll the form back to its top, then move focus to the actions again.
+	for i := 0; i < 100; i++ {
+		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+		m = updated.(*Model)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = updated.(*Model)
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("tab from a scrolled-up form should bring Continue on screen, got %q", seg)
+	}
+}
+
+func TestLiveUIRequestScrollsFocusedButtonOfWrappedRowIntoView(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	actions := make([]model.UIAction, 8)
+	for i := range actions {
+		actions[i] = model.UIAction{Label: fmt.Sprintf("Action %d", i+1), Outcome: fmt.Sprintf("action_%d", i+1)}
+	}
+	m := liveUIFormModel(t, &model.UIStepRequest{StepID: "intro-ui", Title: "Intro", Actions: actions})
+	// A 30-column terminal leaves a 20-column detail pane, and 14 rows leave
+	// a 5-line viewport: the eight buttons cannot share one screen.
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 30, Height: 14})
+	m = updated.(*Model)
+
+	for i := range actions {
+		if i > 0 {
+			updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+			m = updated.(*Model)
+		}
+		label := actions[i].Label
+		if seg := styledSegment(t, m.View(), label); !hasBackground(seg) {
+			t.Fatalf("focused %q should be on screen with its highlight, got %q", label, seg)
+		}
+	}
+	for i := len(actions) - 2; i >= 0; i-- {
+		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+		m = updated.(*Model)
+		label := actions[i].Label
+		if seg := styledSegment(t, m.View(), label); !hasBackground(seg) {
+			t.Fatalf("focused %q should be on screen with its highlight, got %q", label, seg)
+		}
+	}
+}
+
+func TestLiveUIRequestKeepsFocusedControlInViewAfterResize(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Body:   strings.Repeat("A long explanation that fills the pane. ", 12),
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Stop", Outcome: "stop"},
+		},
+	})
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = updated.(*Model)
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("focused Continue should be on screen before the resize, got %q", seg)
+	}
+
+	updated, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 16})
+	m = updated.(*Model)
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("focused Continue should stay on screen after the terminal shrinks, got %q", seg)
+	}
+}
+
+func TestLiveUIRequestKeepsWideCharacterButtonsWholeInNarrowPane(t *testing.T) {
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Actions: []model.UIAction{
+			{Label: "🇺🇸 USA", Outcome: "usa"},
+			{Label: "🇬🇧 UK", Outcome: "uk"},
+		},
+	})
+	// The form body gets 20 columns. Each button fits on its own, but the
+	// pair is 21 columns once each flag counts as two.
+	view := tuistyle.Sanitize(strings.Join(m.liveUIDetailLines(23), "\n"))
+	for _, button := range []string{"[ 🇺🇸 USA ]", "[ 🇬🇧 UK ]"} {
+		if !strings.Contains(view, button) {
+			t.Fatalf("button %q should stay whole on one line, got:\n%s", button, view)
+		}
+	}
+}
+
+func TestLiveUIRequestOpensFormAtTopAndEnterRevealsOffscreenFocus(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	pick := &StepNode{ID: "intro-ui", Type: NodeUI, Status: StatusInProgress, Parent: root}
+	build := &StepNode{ID: "build", Type: NodeShell, Status: StatusPending, Parent: root}
+	root.Children = []*StepNode{pick, build}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.altScreen = true
+	m.running = true
+	m.followActive = true
+	m.followTail = true
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(*Model)
+
+	reply := make(chan model.UIStepResult, 1)
+	updated, _ = m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID: "intro-ui",
+			Title:  "Intro",
+			Body:   strings.Repeat("A long explanation that fills the pane. ", 40),
+			Actions: []model.UIAction{
+				{Label: "Continue", Outcome: "continue"},
+				{Label: "Stop", Outcome: "stop"},
+			},
+		},
+		Reply: reply,
+	})
+	m = updated.(*Model)
+	assertFormAtTop(t, m, "Intro", "a newly opened form")
+
+	// Every way back to the form shows it from the top as well.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(*Model)
+	if got := m.selectedNode(); got != build {
+		t.Fatalf("selected node = %v, want build", got)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m = updated.(*Model)
+	assertFormAtTop(t, m, "Intro", "returning to the form's step")
+
+	for i := 0; i < 100; i++ {
+		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+		m = updated.(*Model)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	m = updated.(*Model)
+	assertFormAtTop(t, m, "Intro", "jumping to the live step with l")
+
+	// The first Enter only brings the offscreen Continue into view.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*Model)
+	if len(reply) != 0 || m.liveUI == nil {
+		t.Fatal("enter on an offscreen focused action should not fire it")
+	}
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("enter should bring the focused Continue on screen, got %q", seg)
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	select {
+	case got := <-reply:
+		if got.Outcome != "continue" {
+			t.Fatalf("outcome = %q, want continue", got.Outcome)
+		}
+	default:
+		t.Fatal("enter on a visible focused action should fire it")
+	}
+}
+
+// A form that opens while follow was tailing a long step's output still opens
+// at its title.
+func TestLiveUIRequestOpensAtTopAfterFollowingAStepToItsEnd(t *testing.T) {
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	build := &StepNode{ID: "build", Type: NodeShell, Status: StatusInProgress, Parent: root}
+	confirm := &StepNode{ID: "confirm", Type: NodeUI, Status: StatusPending, Parent: root}
+	root.Children = []*StepNode{build, confirm}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.altScreen = true
+	m.running = true
+	m.followActive = true
+	m.followTail = true
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.Update(liverun.StepStateMsg{ActiveStepPrefix: "[build]"})
+	m.Update(liverun.OutputChunkMsg{StepPrefix: "[build]", Stream: "stdout", Bytes: []byte(strings.Repeat("build output\n", 200))})
+	if m.selectedNode() != build || m.detailOffset == 0 {
+		t.Fatalf("precondition: follow should show build's output at its end, selected=%v offset=%d", m.selectedNode(), m.detailOffset)
+	}
+
+	build.Status = StatusSuccess
+	confirm.Status = StatusInProgress
+	m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID:     "confirm",
+			StepPrefix: "[confirm]",
+			Title:      "Confirm",
+			Body:       strings.Repeat("A long explanation that fills the pane. ", 40),
+			Actions:    []model.UIAction{{Label: "Continue", Outcome: "continue"}},
+		},
+		Reply: make(chan model.UIStepResult, 1),
+	})
+	if m.selectedNode() != confirm {
+		t.Fatalf("follow should select the form's step, got %v", m.selectedNode())
+	}
+	assertFormAtTop(t, m, "Confirm", "a form opened after following a step to its end")
+}
+
+func TestLiveUIRequestSinglePickerEnterChecksContinueNotOption(t *testing.T) {
+	reply := make(chan model.UIStepResult, 1)
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "pick-cli",
+		Title:  "Pick CLI",
+		Body:   "A long explanation that fills the pane.",
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "CLI",
+			Options: append([]string{"claude"}, fillerOptions(30)...),
+		}},
+		Actions: []model.UIAction{{Label: "Continue", Outcome: "continue"}},
+	})
+	m.liveUIReply = reply
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(*Model)
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "▶ claude") || strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("precondition: the focused option is on screen and Continue is not, got:\n%s", view)
+	}
+
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*Model)
+	if len(reply) != 0 || m.liveUI == nil {
+		t.Fatal("enter should not submit through an offscreen Continue while the option is visible")
+	}
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("enter should bring Continue on screen, got:\n%s", view)
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	select {
+	case got := <-reply:
+		if got.Outcome != "continue" || got.Inputs["cli"] != "claude" {
+			t.Fatalf("result = %+v, want continue with claude", got)
+		}
+	default:
+		t.Fatal("enter with Continue on screen should submit")
+	}
+}
+
+func TestLiveUIRequestEnterOnOffscreenInputMovesFocus(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	reply := make(chan model.UIStepResult, 1)
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "pick-cli",
+		Title:  "Pick CLI",
+		Body:   strings.Repeat("A long explanation that fills the pane. ", 80),
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "CLI",
+			Options: []string{"claude", "codex"},
+		}},
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Cancel", Outcome: "cancel"},
+		},
+	})
+	m.liveUIReply = reply
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(*Model)
+	assertFormAtTop(t, m, "Pick CLI", "a long form")
+
+	// Enter on an input only moves focus, so it is never held back.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*Model)
+	if len(reply) != 0 || m.liveUI == nil {
+		t.Fatal("enter on an input should move focus without submitting")
+	}
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("enter should move focus to Continue and show it, got %q", seg)
+	}
+}
+
+func TestLiveUIRequestFirstTerminalSizeKeepsFormAtTop(t *testing.T) {
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	pick := &StepNode{ID: "intro-ui", Type: NodeUI, Status: StatusInProgress, Parent: root}
+	root.Children = []*StepNode{pick}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.altScreen = true
+	m.running = true
+	// The terminal has not reported its size yet.
+	m.termWidth, m.termHeight = 0, 0
+
+	updated, _ := m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID:  "intro-ui",
+			Title:   "Intro",
+			Body:    strings.Repeat("A long explanation that fills the pane. ", firstSizeBodySentences),
+			Actions: []model.UIAction{{Label: "Continue", Outcome: "continue"}},
+		},
+		Reply: make(chan model.UIStepResult, 1),
+	})
+	m = updated.(*Model)
+	if !strings.Contains(tuistyle.Sanitize(m.View()), "[ Continue ]") {
+		t.Fatalf("precondition: Continue fits the fallback layout, got:\n%s", tuistyle.Sanitize(m.View()))
+	}
+
+	updated, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(*Model)
+	assertFormAtTop(t, m, "Intro", "the first terminal size")
+}
+
+// firstSizeBodySentences makes a body whose Continue fits the fallback
+// layout but falls below an 80x24 terminal.
+const firstSizeBodySentences = 20
+
+// assertFormAtTop fails unless the live form shows its title.
+// assertFormAtTop fails unless the detail pane shows its document from the
+// first line and the form's first line is its title.
+func assertFormAtTop(t *testing.T, m *Model, title, when string) {
+	t.Helper()
+	view := tuistyle.Sanitize(m.View())
+	top := tuistyle.Sanitize(m.liveUIDetailLines(m.rightPaneWidth())[0])
+	if !strings.Contains(view, top) {
+		t.Fatalf("%s should show the detail from its first line %q, got:\n%s", when, top, view)
+	}
+	rows := strings.Split(view, "\n")
+	label := slices.IndexFunc(rows, func(row string) bool { return strings.HasSuffix(row, "▎ "+currentFormLabel) })
+	if label < 0 || label+1 >= len(rows) || !strings.HasSuffix(rows[label+1], "▎ "+title) {
+		t.Fatalf("%s should show the title %q as the form's first line, got:\n%s", when, title, view)
+	}
+}
+
+func fillerOptions(n int) []string {
+	options := make([]string, n)
+	for i := range options {
+		options[i] = fmt.Sprintf("option %02d", i+1)
+	}
+	return options
+}
+
+// assertFormFitsPane fails when a form line is wider than the detail pane,
+// where the renderer would clip it and drop its styling.
+func assertFormFitsPane(t *testing.T, view string, paneWidth int) {
+	t.Helper()
+	for _, line := range strings.Split(view, "\n") {
+		if !strings.HasPrefix(tuistyle.Sanitize(line), "▎") {
+			continue
+		}
+		if w := lipgloss.Width(line); w > paneWidth {
+			t.Fatalf("line is %d columns, wider than the %d-column pane: %q", w, paneWidth, tuistyle.Sanitize(line))
+		}
+	}
+}
+
+func liveUIFormModel(t *testing.T, req *model.UIStepRequest) *Model {
+	t.Helper()
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	pick := &StepNode{ID: req.StepID, Type: NodeUI, Status: StatusInProgress, Parent: root}
+	root.Children = []*StepNode{pick}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.altScreen = true
+	m.running = true
+
+	updated, _ := m.Update(&liverun.UIRequestMsg{Request: *req, Reply: make(chan model.UIStepResult, 1)})
+	return updated.(*Model)
+}
+
+var backgroundSGR = regexp.MustCompile(`\x1b\[(?:\d+;)*48;`)
+
+// hasBackground reports whether s contains an SGR sequence that sets a
+// background color.
+func hasBackground(s string) bool {
+	return backgroundSGR.MatchString(s)
+}
+
+// lineWithText returns the rendered line showing text, failing the test when
+// text is not on screen.
+func lineWithText(t *testing.T, view, text string) string {
+	t.Helper()
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(tuistyle.Sanitize(line), text) {
+			return line
+		}
+	}
+	t.Fatalf("%q is not rendered:\n%s", text, tuistyle.Sanitize(view))
+	return ""
+}
+
+// styledSegment returns the styling in effect for text on its line: every
+// SGR sequence since the last reset before it, followed by text.
+func styledSegment(t *testing.T, view, text string) string {
+	t.Helper()
+	line := lineWithText(t, view, text)
+	idx := strings.Index(line, text)
+	if idx < 0 {
+		t.Fatalf("%q is split by styling in line %q", text, line)
+	}
+	prefix := line[:idx]
+	var active []string
+	for _, sgr := range sgrSequence.FindAllString(prefix, -1) {
+		if sgr == "\x1b[0m" || sgr == "\x1b[m" {
+			active = active[:0]
+			continue
+		}
+		active = append(active, sgr)
+	}
+	return strings.Join(active, "") + text
+}
+
+var sgrSequence = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
 func TestLiveUIRequestEscUsesRunViewQuitConfirmationAtTopLevel(t *testing.T) {
 	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}

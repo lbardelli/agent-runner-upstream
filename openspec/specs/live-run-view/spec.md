@@ -309,6 +309,8 @@ When auto-follow is paused because the user navigated or manually drilled elsewh
 
 Existing UI input routing and quit behavior SHALL remain: Left/Right, Tab, Shift-Tab, Enter, and other keys operate the selected form only when applicable to its focused control; Up/Down remain tree navigation; Ctrl+C exits immediately; and keys consumed by the form SHALL NOT trigger chrome actions. Enter SHALL drill only when a non-UI drillable container is selected. The live run view SHALL NOT retain a separate `d` drill shortcut.
 
+A form SHALL show from its top whenever it comes into view: when it opens, when the selection returns to its step, and after `l`. Keys that move focus within the form SHALL scroll the detail pane just enough to show the focused control, and a terminal resize SHALL keep a focused control on screen if it was on screen before the resize; the first terminal size measurement SHALL keep the form's opening position. When Enter would fire an action whose button is outside the visible detail pane, Enter SHALL scroll that button into view instead of firing it; the next Enter fires it. An Enter that only moves focus SHALL move it and scroll the new focus into view.
+
 #### Scenario: Workflow name and sidebar visible during a UI step
 - **WHEN** a UI step is selected and active
 - **THEN** the workflow breadcrumb, inline active tree, and UI form are visible together
@@ -328,6 +330,10 @@ Existing UI input routing and quit behavior SHALL remain: Left/Right, Tab, Shift
 #### Scenario: UI step in sibling sub-workflow leaves stale drill-in
 - **WHEN** the user manually navigated or drilled away before a UI step becomes active
 - **THEN** the UI step remains pending without forcing a scope or selection change
+
+#### Scenario: Long form opens at its title
+- **WHEN** a UI step's form is taller than the detail pane and its focused action is below the visible area
+- **THEN** the form opens showing its title and introduction, the first Enter scrolls the focused action into view without firing it, and the next Enter fires it
 
 #### Scenario: Jump-to-live returns to UI without drilling
 - **WHEN** a UI step is active and the user presses `l`

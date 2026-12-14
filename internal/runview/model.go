@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -150,6 +151,9 @@ type Model struct {
 
 	liveUI       *uistep.Model
 	liveUIStepID string
+	// liveUIPrefix is the pending form step's audit prefix, used to find
+	// its node when the audit trail does not show it in progress.
+	liveUIPrefix string
 	liveUIReply  chan<- model.UIStepResult
 }
 
@@ -679,10 +683,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// ---- Keyboard / mouse ----
 
 	case tea.KeyMsg:
-		if m.quitConfirming {
+		if m.quitConfirming || m.showLegend || m.showSummary || m.suspended || !m.altScreen {
 			return m.handleKey(msg)
 		}
-		if m.liveUI != nil && m.liveUIVisible() {
+		if m.liveUIVisible() {
 			return m.handleLiveUIKey(msg)
 		}
 		return m.handleKey(msg)
@@ -704,12 +708,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *Model) handleUIRequestMsg(msg *liverun.UIRequestMsg) (tea.Model, tea.Cmd) {
 	m.liveUI = uistep.NewModel(&msg.Request)
 	m.liveUIStepID = msg.Request.StepID
+	m.liveUIPrefix = msg.Request.StepPrefix
 	m.liveUIReply = msg.Reply
 	m.refreshData()
 	if m.followActive {
-		m.applyAutoFollowToInProgress()
+		m.applyAutoFollowCursor()
 	}
 	m.rebuildDetail()
+	if m.liveUIVisible() {
+		// A new form opens at its title so its introduction is read first.
+		m.detailOffset = 0
+	}
 	return m.handleShowTUIMsg()
 }
 
@@ -785,22 +794,49 @@ func (m *Model) handleLiveUIKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if !m.liveUI.HandlesKey(msg.String()) {
 		return m.handleKey(msg)
 	}
+	if msg.String() == "enter" && m.holdEnterForOffscreenAction() {
+		return m, nil
+	}
 
 	next, _ := m.liveUI.Update(msg)
 	if updated, ok := next.(*uistep.Model); ok {
 		m.liveUI = updated
+	}
+	if m.liveUI != nil && !m.liveUI.Done() {
+		m.scrollLiveUIFocusIntoView()
 	}
 	if m.liveUI != nil && m.liveUI.Done() {
 		result := m.liveUI.Result()
 		reply := m.liveUIReply
 		m.liveUI = nil
 		m.liveUIStepID = ""
+		m.liveUIPrefix = ""
 		m.liveUIReply = nil
 		if reply != nil {
 			reply <- result
 		}
 	}
 	return m, nil
+}
+
+// holdEnterForOffscreenAction keeps Enter from firing an action whose button
+// the user cannot see: while that button is offscreen, Enter only scrolls it
+// into view. It reports whether Enter was held. An Enter that only moves
+// focus is never held; the new focus is scrolled into view after the update.
+func (m *Model) holdEnterForOffscreenAction() bool {
+	action, ok := m.liveUI.EnterAction()
+	if !ok {
+		return false
+	}
+	current, target, rendered := m.liveUILineOffsets(actionFormLine(action))
+	if !rendered {
+		return true
+	}
+	if current != target {
+		m.detailOffset = target
+		return true
+	}
+	return false
 }
 
 func (m *Model) scrollLiveUI(delta int) {
@@ -837,17 +873,21 @@ func (m *Model) liveUIVisible() bool {
 		return false
 	}
 	active := m.liveUINode()
-	if active == nil {
-		return true
-	}
-	return m.selectedNode() == active
+	return active != nil && m.selectedNode() == active
 }
 
 func (m *Model) liveUINode() *StepNode {
 	if m.liveUIStepID == "" {
 		return nil
 	}
-	return findDeepestInProgressUI(m.tree.Root, m.liveUIStepID)
+	if active := findDeepestInProgressUI(m.tree.Root, m.liveUIStepID); active != nil {
+		return active
+	}
+	// Without the audit trail, the request's own prefix locates the step.
+	if active := m.tree.FindByPrefix(m.liveUIPrefix); active != nil && active.Type == NodeUI && active.ID == m.liveUIStepID {
+		return active
+	}
+	return nil
 }
 
 func (m *Model) followLiveUI() {
@@ -863,6 +903,11 @@ func (m *Model) followLiveUI() {
 }
 
 func (m *Model) handleWindowSize(msg tea.WindowSizeMsg) {
+	// Keep a focused control the user could see on screen; a form still
+	// showing its introduction stays at its top. The first measurement
+	// replaces a fallback layout the user never saw, so it keeps the
+	// opening position.
+	keepFocusInView := m.termWidth > 0 && m.termHeight > 0 && m.liveUIFocusInView()
 	m.termWidth = msg.Width
 	m.termHeight = msg.Height
 	// A resize establishes a new layout measurement rather than preserving an
@@ -870,6 +915,9 @@ func (m *Model) handleWindowSize(msg tea.WindowSizeMsg) {
 	m.sidebarWidth = 0
 	lineCount := m.rebuildDetail()
 	m.clampDetailOffset(lineCount)
+	if keepFocusInView {
+		m.scrollLiveUIFocusIntoView()
+	}
 }
 
 func (m *Model) handleOutputChunkMsg(msg liverun.OutputChunkMsg) {
@@ -1532,21 +1580,104 @@ func (m *Model) rightPaneLineCount(fallback int) int {
 }
 
 func (m *Model) liveUIDetailLines(width int) []string {
+	lines, _, _ := m.liveUIDetail(width)
+	return lines
+}
+
+// liveUIDetail renders the selected detail with the embedded form. It also
+// returns the form's layout and a function giving the first and last screen
+// lines of a form line.
+func (m *Model) liveUIDetail(width int) (lines []string, layout uistep.Layout, span func(formLine int) (start, end int)) {
 	if m.liveUI == nil {
-		return nil
+		return nil, layout, span
 	}
 	// The rail consumes three columns, so give the embedded form only the
 	// remaining selected-detail width before the document wraps it.
 	m.liveUI.SetWidth(max(1, width-3))
+	view, layout := m.liveUI.Render()
 	doc := m.selectedDetailDocument(width)
 	for i := range doc.sections {
 		if doc.sections[i].label == currentFormLabel {
-			doc.sections[i].body = m.liveUI.View()
+			doc.sections[i].body = view
 			doc.sections[i].copy = ""
+			doc.sections[i].styled = true
 			break
 		}
 	}
-	return doc.renderScreen()
+	lines = doc.renderScreen()
+	formLabelLine := slices.IndexFunc(lines, func(line string) bool {
+		return tuistyle.Sanitize(line) == "▎ "+currentFormLabel
+	})
+	if formLabelLine < 0 {
+		return lines, layout, span
+	}
+	// Map a form line to screen lines: every form line above it may wrap
+	// to several screen lines in the pane. The document wraps at its own
+	// width, which has a minimum, so the mapping wraps at that width too.
+	wrapWidth := doc.width - 3
+	span = func(formLine int) (int, int) {
+		formLines := strings.Split(view, "\n")
+		formLine = min(max(formLine, 0), len(formLines)-1)
+		start := formLabelLine + 1
+		for _, line := range formLines[:formLine] {
+			start += len(wrappedStyledLines(line, wrapWidth))
+		}
+		return start, start + len(wrappedStyledLines(formLines[formLine], wrapWidth)) - 1
+	}
+	return lines, layout, span
+}
+
+func focusedFormLine(layout uistep.Layout) int { return layout.FocusedLine }
+
+func actionFormLine(action int) func(uistep.Layout) int {
+	return func(layout uistep.Layout) int { return layout.ActionLines[action] }
+}
+
+// scrollLiveUIFocusIntoView moves the detail viewport by the least amount
+// that shows the form's focused control. It is not a user scroll, so it
+// leaves the workflow's follow state alone.
+func (m *Model) scrollLiveUIFocusIntoView() {
+	if !m.liveUIVisible() {
+		return
+	}
+	if _, target, rendered := m.liveUILineOffsets(focusedFormLine); rendered {
+		m.detailOffset = target
+	}
+}
+
+// liveUIFocusInView reports whether the visible live form shows its focused
+// control.
+func (m *Model) liveUIFocusInView() bool {
+	if !m.liveUIVisible() {
+		return false
+	}
+	current, target, rendered := m.liveUILineOffsets(focusedFormLine)
+	return rendered && current == target
+}
+
+// liveUILineOffsets returns the detail offset in effect and the nearest
+// offset that shows the chosen form line. A line taller than the viewport
+// is shown from its first screen line. The offsets are valid only when the
+// form is rendered and the pane has room beyond the detail rail.
+func (m *Model) liveUILineOffsets(formLine func(uistep.Layout) int) (current, target int, rendered bool) {
+	width := m.rightPaneWidth()
+	if width <= 2 {
+		return 0, 0, false
+	}
+	lines, layout, span := m.liveUIDetail(width)
+	if span == nil {
+		return 0, 0, false
+	}
+	start, end := span(formLine(layout))
+	height := m.bodyHeight()
+	current = min(m.detailOffset, max(0, len(lines)-height))
+	switch {
+	case start < current:
+		return current, start, true
+	case end >= current+height:
+		return current, min(end-height+1, start), true
+	}
+	return current, current, true
 }
 
 // rightPaneWidth estimates the right-pane width for selected-detail line
