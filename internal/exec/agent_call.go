@@ -208,7 +208,7 @@ func (h *AgentCallHandler) HandleAgentCall(ctx context.Context, envelope control
 		})
 	}
 	parent := h.childParentContext(ctx)
-	childCtx, cancel := context.WithCancelCause(context.WithoutCancel(parent))
+	childCtx, cancel := context.WithCancelCause(WithAgentCallWorker(context.WithoutCancel(parent)))
 	record := &acceptedAgentCall{
 		callID: h.options.NewID(), requestID: envelope.RequestID, parentAttemptID: envelope.AttemptID, target: resolved.target,
 		resolved: resolved, activity: newActivityTracker(resolved.adapter, h.options.Now),
@@ -1161,3 +1161,19 @@ func (discardLogger) Printf(string, ...any) {}
 func (discardLogger) Errorf(string, ...any) {}
 
 var _ control.AgentCallHandler = (*AgentCallHandler)(nil)
+
+type agentCallWorkerKey struct{}
+
+// WithAgentCallWorker marks ctx as belonging to an agent started through an
+// agent call. Such an agent runs on a worker goroutine of its own while the
+// workflow runner waits on the agent that called it, so the worker stopping
+// does not mean the workflow runner has stopped.
+func WithAgentCallWorker(ctx context.Context) context.Context {
+	return context.WithValue(ctx, agentCallWorkerKey{}, true)
+}
+
+// IsAgentCallWorker reports whether ctx was marked by WithAgentCallWorker.
+func IsAgentCallWorker(ctx context.Context) bool {
+	worker, _ := ctx.Value(agentCallWorkerKey{}).(bool)
+	return worker
+}

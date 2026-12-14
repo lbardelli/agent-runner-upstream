@@ -1,7 +1,10 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/codagent/agent-runner/internal/model"
@@ -106,19 +109,23 @@ func (h *RunHandle) AbandonErr() error {
 }
 
 // recordAbandoned closes the run, marks its state abandoned and finalizes it
-// with the abandoned outcome. When the run cannot be closed, nothing else is
-// written and the run lock stays held until the process exits, so the run
-// can still be resumed.
+// with the abandoned outcome. When the run cannot be closed, or its state
+// cannot be marked abandoned, the close is undone, nothing else is written and
+// the run lock stays held until the process exits, so the run can still be
+// resumed.
 func recordAbandoned(rs *runState) error {
 	if err := runlock.CloseHeld(rs.sessionDir); err != nil {
 		return fmt.Errorf("close run: %w", err)
 	}
-	stateErr := updateState(rs.sessionDir, func(state *model.RunState) {
+	if err := updateState(rs.sessionDir, func(state *model.RunState) {
 		state.Abandoned = true
-	})
-	finalizeRun(rs, ResultAbandoned)
-	if stateErr != nil {
-		return fmt.Errorf("mark state abandoned: %w", stateErr)
+	}); err != nil {
+		err = fmt.Errorf("mark state abandoned: %w", err)
+		if reopenErr := os.Remove(filepath.Join(rs.sessionDir, runlock.ClosedMarkerName)); reopenErr != nil {
+			return errors.Join(err, fmt.Errorf("undo close: %w", reopenErr))
+		}
+		return err
 	}
+	finalizeRun(rs, ResultAbandoned)
 	return nil
 }

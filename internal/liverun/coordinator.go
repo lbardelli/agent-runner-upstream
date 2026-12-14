@@ -41,14 +41,13 @@ type Coordinator struct {
 	agents       map[*activeAgent]struct{}
 	subprocesses map[*activeSubprocess]struct{}
 	quitting     bool
-	canceling    bool
 	halt         chan struct{}
 	// stopped is closed by StopForQuit and StopForCancel, so a runner waiting
 	// on a UI step reply parks instead of waiting for a TUI that has exited.
 	stopped  chan struct{}
 	stopOnce sync.Once
-	// onPark, set by StopForCancel, runs once on the first goroutine that
-	// parks; parked is closed after it has run.
+	// onPark, set by StopForCancel, runs once where the workflow runner
+	// first parks; parked is closed after it has run.
 	onPark   func()
 	parkOnce sync.Once
 	parked   chan struct{}
@@ -72,7 +71,7 @@ func NewCoordinator(program terminalProgram, sessionDir string) *Coordinator {
 // eliminates the restore-then-release flicker between consecutive
 // interactive steps.
 func (c *Coordinator) BeforeInteractive() error {
-	c.holdIfQuitting()
+	c.holdIfQuitting(false)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.suspended {
@@ -101,7 +100,7 @@ func (c *Coordinator) AfterInteractive() error {
 // PrepareForStep is called before each leaf step begins. It decides whether
 // to restore the terminal based on whether the upcoming step is interactive.
 func (c *Coordinator) PrepareForStep(interactive bool) {
-	c.holdIfQuitting()
+	c.holdIfQuitting(false)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if interactive {
@@ -166,7 +165,7 @@ func (c *Coordinator) HandleUIStep(req *model.UIStepRequest) (model.UIStepResult
 		return result, nil
 	case <-c.stopped:
 		// The TUI has exited and will never reply.
-		c.park()
+		c.park(false)
 		return model.UIStepResult{}, ErrQuitRequested
 	}
 }

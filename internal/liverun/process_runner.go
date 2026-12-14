@@ -374,7 +374,7 @@ func (r *tuiProcessRunner) compositeWriterFor(scope outputScope, stream, ext str
 // persisting raw bytes to output files. Behaves identically to realProcessRunner
 // from the caller's perspective; ProcessResult is always populated.
 func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir string) (iexec.ProcessResult, error) {
-	r.coord.holdIfQuitting()
+	r.coord.holdIfQuitting(false)
 	// The command runs in a process group of its own, which is not the
 	// terminal's foreground group: it gets no terminal stdin, since reading
 	// the terminal would stop it, and the TUI owns the terminal anyway.
@@ -397,7 +397,7 @@ func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir stri
 	err := r.coord.runSubprocess(c)
 	// A quit leaves the subprocess running and a cancel stops it; either way,
 	// park instead of reporting a result the runner would record.
-	r.coord.holdIfQuitting()
+	r.coord.holdIfQuitting(false)
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -427,11 +427,11 @@ func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir stri
 // Supervised invocations (own process group) are registered with the
 // coordinator so a live-run quit can cancel them; see StopForQuit.
 func (r *tuiProcessRunner) RunAgent(options *iexec.AgentProcessOptions) (iexec.ProcessResult, error) {
-	r.coord.holdIfQuitting()
 	ctx := options.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	r.coord.holdIfQuitting(iexec.IsAgentCallWorker(ctx))
 	if !options.Supervision.ProcessGroup {
 		return r.runAgentCommand(ctx, options, nil)
 	}
@@ -531,7 +531,7 @@ func (r *tuiProcessRunner) RunScriptWithEnv(path string, stdin []byte, captureSt
 }
 
 func (r *tuiProcessRunner) runScript(path string, stdin []byte, captureStdout bool, workdir string, environment []string) (iexec.ProcessResult, error) {
-	r.coord.holdIfQuitting()
+	r.coord.holdIfQuitting(false)
 	defer func() {
 		r.mu.Lock()
 		r.cancelDelayedStepLocked()
@@ -558,7 +558,7 @@ func (r *tuiProcessRunner) runScript(path string, stdin []byte, captureStdout bo
 	err := r.coord.runSubprocess(c)
 	// A quit leaves the subprocess running and a cancel stops it; either way,
 	// park instead of reporting a result the runner would record.
-	r.coord.holdIfQuitting()
+	r.coord.holdIfQuitting(false)
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError

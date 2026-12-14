@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -139,12 +140,24 @@ func TestStopForQuitLeavesUnsupervisedAgentAlone(t *testing.T) {
 	}
 }
 
-func TestStopForQuitBlocksLaterProcessLaunches(t *testing.T) {
+func TestStopBlocksLaterProcessLaunches(t *testing.T) {
+	stops := map[string]func(c *Coordinator){
+		"quit":   func(c *Coordinator) { c.StopForQuit(time.Second) },
+		"cancel": func(c *Coordinator) { c.StopForCancel(time.Second, nil) },
+	}
+	for stopName, stop := range stops {
+		t.Run(stopName, func(t *testing.T) {
+			assertStopBlocksLaterProcessLaunches(t, stop)
+		})
+	}
+}
+
+func assertStopBlocksLaterProcessLaunches(t *testing.T, stop func(*Coordinator)) {
 	coord := NewCoordinator(&mockProgram{}, "")
 	releaseHalt(t, coord)
 	runner := coord.TUIProcessRunner(unusedRunner{})
 	workdir := t.TempDir()
-	coord.StopForQuit(time.Second)
+	stop(coord)
 
 	launches := map[string]func(){
 		"agent": func() {
@@ -153,7 +166,14 @@ func TestStopForQuitBlocksLaterProcessLaunches(t *testing.T) {
 				Supervision: iexec.AgentProcessSupervision{ProcessGroup: true},
 			})
 		},
-		"shell":       func() { _, _ = runner.RunShell("touch shell.ran", false, workdir) },
+		"shell": func() { _, _ = runner.RunShell("touch shell.ran", false, workdir) },
+		// A shell command or script whose step passed its hold point just
+		// before the stop: the launch itself must not start the process.
+		"subprocess": func() {
+			cmd := exec.Command("sh", "-c", "touch subprocess.ran")
+			cmd.Dir = workdir
+			_ = coord.runSubprocess(cmd)
+		},
 		"step":        func() { coord.PrepareForStep(false) },
 		"interactive": func() { _ = coord.BeforeInteractive() },
 	}
@@ -165,13 +185,13 @@ func TestStopForQuitBlocksLaterProcessLaunches(t *testing.T) {
 		}()
 		select {
 		case <-returned:
-			t.Fatalf("%s launch returned after quit; later steps must not start", name)
+			t.Fatalf("%s launch returned after the stop; later steps must not start", name)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	for _, marker := range []string{"agent.ran", "shell.ran"} {
+	for _, marker := range []string{"agent.ran", "shell.ran", "subprocess.ran"} {
 		if _, err := os.Stat(filepath.Join(workdir, marker)); err == nil {
-			t.Fatalf("%s exists: a process launched after quit", marker)
+			t.Fatalf("%s exists: a process launched after the stop", marker)
 		}
 	}
 }
@@ -284,6 +304,75 @@ func TestStopForCancelStopsSubprocessGroup(t *testing.T) {
 			default:
 			}
 		})
+	}
+}
+
+// A process that left the step's process group can keep the step's output
+// pipes open after the cancel stopped the group. The runner must still park,
+// so the cancel can record the abandoned run.
+func TestStopForCancelParksDespiteDetachedChildHoldingOutput(t *testing.T) {
+	// set -m puts the background child in a process group of its own.
+	body := `set -m; sleep 60 & echo $! > child.pid; echo $$ > step.pid; wait`
+	for name, launch := range subprocessLaunches(t) {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			coord := NewCoordinator(&mockProgram{}, "")
+			releaseHalt(t, coord)
+			runner := coord.TUIProcessRunner(unusedRunner{})
+			workdir := t.TempDir()
+
+			go launch(runner, workdir, body)
+			stepPID := readPID(t, filepath.Join(workdir, "step.pid"))
+			childPID := readPID(t, filepath.Join(workdir, "child.pid"))
+			t.Cleanup(func() {
+				_ = syscall.Kill(-stepPID, syscall.SIGKILL)
+				_ = syscall.Kill(-childPID, syscall.SIGKILL)
+			})
+
+			coord.StopForCancel(5*time.Second, nil)
+
+			waitParked(t, coord)
+			if processGone(childPID) {
+				t.Fatal("the detached child is gone; the test no longer holds the output pipes open")
+			}
+		})
+	}
+}
+
+// A nested agent call runs on a worker goroutine of its own. When it parks
+// before the workflow runner does, the cancel's hook must wait for the
+// runner: recording the outcome while the runner is still unwinding would
+// close the run under it.
+func TestStopForCancelRunsHookOnlyWhereTheWorkflowRunnerParks(t *testing.T) {
+	coord := NewCoordinator(&mockProgram{}, "")
+	releaseHalt(t, coord)
+	runner := coord.TUIProcessRunner(unusedRunner{})
+	workdir := t.TempDir()
+
+	go func() {
+		_, _ = runner.RunAgent(&iexec.AgentProcessOptions{
+			Context:     iexec.WithAgentCallWorker(context.Background()),
+			Args:        []string{"sh", "-c", `echo $$ > worker.pid; while :; do sleep 1; done`},
+			Workdir:     workdir,
+			Supervision: iexec.AgentProcessSupervision{ProcessGroup: true, TerminationGrace: 50 * time.Millisecond},
+		})
+	}()
+	readPID(t, filepath.Join(workdir, "worker.pid"))
+
+	parks := 0
+	if result := coord.StopForCancel(2*time.Second, func() { parks++ }); result.Canceled != 1 || result.TimedOut {
+		t.Fatalf("StopForCancel() = %+v, want the worker's agent stopped", result)
+	}
+	select {
+	case <-coord.parked:
+		t.Fatal("the cancel's hook ran where an agent-call worker parked, before the workflow runner stopped")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	go coord.PrepareForStep(false) // the workflow runner reaches its next hold point
+	waitParked(t, coord)
+	if parks != 1 {
+		t.Fatalf("park hook ran %d times, want once", parks)
 	}
 }
 

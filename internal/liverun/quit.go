@@ -3,6 +3,8 @@ package liverun
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
@@ -27,11 +29,13 @@ type QuitResult struct {
 // activeAgent tracks one supervised agent invocation that StopForQuit can
 // cancel. done is closed once the process group has been cleaned up;
 // groupGone, valid after done is closed, reports whether that cleanup left no
-// member of the group running.
+// member of the group running. worker is true for an agent started through an
+// agent call, which runs on a goroutine other than the workflow runner's.
 type activeAgent struct {
 	cancel    context.CancelCauseFunc
 	done      chan struct{}
 	groupGone bool
+	worker    bool
 }
 
 // activeSubprocess tracks one shell command or script, running in a process
@@ -76,10 +80,10 @@ func (c *Coordinator) StopForQuit(timeout time.Duration) QuitResult {
 // StopForCancel stops the run on behalf of a user who canceled it. It holds
 // the runner as StopForQuit does, and stops every running supervised agent
 // invocation and every shell command or script process group, waiting up to
-// timeout for them to be gone. onPark runs once, on the first goroutine the
-// coordinator parks from then on, before it blocks: the caller records the
-// run's abandoned outcome there, once the runner can no longer record
-// anything else.
+// timeout for them to be gone. onPark runs once, where the workflow runner
+// first parks from then on, before it blocks: the caller records the run's
+// abandoned outcome there, once the runner can no longer record anything
+// else. An agent-call worker parking first does not run it.
 func (c *Coordinator) StopForCancel(timeout time.Duration, onPark func()) QuitResult {
 	return c.stop(timeout, true, onPark)
 }
@@ -88,7 +92,6 @@ func (c *Coordinator) stop(timeout time.Duration, cancelRun bool, onPark func())
 	c.mu.Lock()
 	c.quitting = true
 	if cancelRun {
-		c.canceling = true
 		c.onPark = onPark
 	}
 	agents := make([]*activeAgent, 0, len(c.agents))
@@ -137,27 +140,32 @@ func (c *Coordinator) isQuitting() bool {
 	return c.quitting
 }
 
-// holdIfQuitting parks the calling (runner) goroutine once the user has quit
-// or canceled, so no later step or process starts and no result is recorded.
-func (c *Coordinator) holdIfQuitting() {
+// holdIfQuitting parks the calling goroutine once the user has quit or
+// canceled, so no later step or process starts and no result is recorded.
+// worker is true on an agent-call worker's goroutine, false on the workflow
+// runner's.
+func (c *Coordinator) holdIfQuitting(worker bool) {
 	if c.isQuitting() {
-		c.park()
+		c.park(worker)
 	}
 }
 
-// park blocks the calling goroutine for good. The first goroutine to park
-// runs the cancel's onPark hook first, if any. The process exits or is
-// replaced shortly after.
-func (c *Coordinator) park() {
-	c.parkOnce.Do(func() {
-		c.mu.Lock()
-		onPark := c.onPark
-		c.mu.Unlock()
-		if onPark != nil {
-			onPark()
-		}
-		close(c.parked)
-	})
+// park blocks the calling goroutine for good. The workflow runner's first
+// park runs the cancel's onPark hook first, if any; an agent-call worker's
+// park never does, since the workflow runner may still be unwinding. The
+// process exits or is replaced shortly after.
+func (c *Coordinator) park(worker bool) {
+	if !worker {
+		c.parkOnce.Do(func() {
+			c.mu.Lock()
+			onPark := c.onPark
+			c.mu.Unlock()
+			if onPark != nil {
+				onPark()
+			}
+			close(c.parked)
+		})
+	}
 	<-c.halt
 }
 
@@ -165,12 +173,12 @@ func (c *Coordinator) park() {
 // cancel it. It parks instead when the user has already quit.
 func (c *Coordinator) beginAgent(parent context.Context) (context.Context, *activeAgent) {
 	ctx, cancel := context.WithCancelCause(parent)
-	agent := &activeAgent{cancel: cancel, done: make(chan struct{})}
+	agent := &activeAgent{cancel: cancel, done: make(chan struct{}), worker: iexec.IsAgentCallWorker(parent)}
 	c.mu.Lock()
 	if c.quitting {
 		c.mu.Unlock()
 		cancel(ErrQuitRequested)
-		c.park()
+		c.park(agent.worker)
 		return ctx, agent
 	}
 	c.agents[agent] = struct{}{}
@@ -194,35 +202,149 @@ func (c *Coordinator) endAgent(agent *activeAgent, cleanupGroup func() bool) {
 	if quitting {
 		agent.groupGone = cleanupGroup()
 		close(agent.done)
-		c.park()
+		c.park(agent.worker)
 		return
 	}
 	close(agent.done)
 	c.send(ActiveAgentsMsg{Count: count})
 }
 
+// subprocessOutputDrain bounds how long a stopped shell command or script's
+// output is still read once its process group is gone. A process that left
+// the group can hold the output pipes open for good.
+const subprocessOutputDrain = time.Second
+
 // runSubprocess runs a shell command or script in a process group of its own
 // and waits for it, so StopForCancel can stop the command with every
-// descendant that stays in its group. A quit leaves it running.
+// descendant that stays in its group. A quit leaves it running. The launch
+// and the stop decision are serialized: once StopForQuit or StopForCancel has
+// been called, the command is never started and the caller parks instead.
 func (c *Coordinator) runSubprocess(cmd *exec.Cmd) error {
 	iexec.ConfigureProcessGroup(cmd)
-	if err := cmd.Start(); err != nil {
+	stdio, err := pipeSubprocessIO(cmd)
+	if err != nil {
 		return err
 	}
-	sub := &activeSubprocess{processGroupID: cmd.Process.Pid, done: make(chan struct{})}
+	sub := &activeSubprocess{done: make(chan struct{})}
 	c.mu.Lock()
-	canceling := c.canceling
-	if !canceling {
-		c.subprocesses[sub] = struct{}{}
+	if c.quitting {
+		c.mu.Unlock()
+		stdio.closeAll()
+		c.park(false)
+		return ErrQuitRequested
 	}
+	if err := cmd.Start(); err != nil {
+		c.mu.Unlock()
+		stdio.closeAll()
+		return err
+	}
+	sub.processGroupID = cmd.Process.Pid
+	c.subprocesses[sub] = struct{}{}
 	c.mu.Unlock()
-	if canceling {
-		// The cancel came while the command was starting, too late to see it.
-		sub.stop()
-	}
-	err := cmd.Wait()
+	stdio.start()
+	err = cmd.Wait()
+	stdio.wait(sub.done, subprocessOutputDrain)
 	c.mu.Lock()
 	delete(c.subprocesses, sub)
 	c.mu.Unlock()
 	return err
+}
+
+// subprocessIO carries a command's stdin, stdout and stderr through pipes
+// this process copies itself, in place of the ones exec.Cmd would create and
+// wait for. Cmd.Wait then returns once the command exits, and reading its
+// output can be cut short after a cancel, even while a process that left the
+// command's process group still holds a pipe open.
+type subprocessIO struct {
+	childEnds  []*os.File // handed to the command; closed here after Start
+	parentEnds []*os.File // copied here; closed to cut the copying short
+	copies     []func()
+	done       chan struct{}
+}
+
+func pipeSubprocessIO(cmd *exec.Cmd) (*subprocessIO, error) {
+	p := &subprocessIO{done: make(chan struct{})}
+	if src := cmd.Stdin; src != nil {
+		if _, isFile := src.(*os.File); !isFile {
+			r, w, err := os.Pipe()
+			if err != nil {
+				return nil, err
+			}
+			cmd.Stdin = r
+			p.childEnds = append(p.childEnds, r)
+			p.parentEnds = append(p.parentEnds, w)
+			p.copies = append(p.copies, func() {
+				_, _ = io.Copy(w, src)
+				_ = w.Close()
+			})
+		}
+	}
+	for _, out := range []*io.Writer{&cmd.Stdout, &cmd.Stderr} {
+		dst := *out
+		if dst == nil {
+			continue
+		}
+		if _, isFile := dst.(*os.File); isFile {
+			continue
+		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			p.closeAll()
+			return nil, err
+		}
+		*out = w
+		p.childEnds = append(p.childEnds, w)
+		p.parentEnds = append(p.parentEnds, r)
+		p.copies = append(p.copies, func() { _, _ = io.Copy(dst, r) })
+	}
+	return p, nil
+}
+
+// start closes this process's copies of the command's pipe ends and starts
+// copying. Call it once the command has started.
+func (p *subprocessIO) start() {
+	closeFiles(p.childEnds)
+	var wg sync.WaitGroup
+	for _, copyFn := range p.copies {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			copyFn()
+		}()
+	}
+	go func() {
+		wg.Wait()
+		closeFiles(p.parentEnds)
+		close(p.done)
+	}()
+}
+
+// wait returns once copying has finished. After stopped is closed it waits
+// at most bound more, then closes the pipes and waits for the copying to end.
+func (p *subprocessIO) wait(stopped <-chan struct{}, bound time.Duration) {
+	select {
+	case <-p.done:
+		return
+	case <-stopped:
+	}
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+	case <-timer.C:
+		closeFiles(p.parentEnds)
+		<-p.done
+	}
+}
+
+// closeAll closes every pipe end, for a command that never started.
+func (p *subprocessIO) closeAll() {
+	closeFiles(p.childEnds)
+	closeFiles(p.parentEnds)
+}
+
+func closeFiles(files []*os.File) {
+	for _, f := range files {
+		_ = f.Close()
+	}
 }

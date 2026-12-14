@@ -121,25 +121,35 @@ func assertAbandoned(t *testing.T, sessionDir string) {
 }
 
 // A cancel claimed mid-step is recorded where the runner is held, as the
-// live-run coordinator's park hook does, and no later step runs.
+// live-run coordinator's park hook does. That no later step runs is the
+// coordinator's guarantee, covered by its own tests and the PTY test.
 func TestCanceledRunRecordsOneAbandonedOutcomeWhereRunnerIsHeld(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
+	unpark := make(chan struct{})
 	var handle *RunHandle
-	var commands []string
 	runner := &hookRunner{onShell: func(cmd string) {
-		commands = append(commands, cmd)
 		if cmd != "first" {
 			return
 		}
 		close(started)
 		<-release
-		// Held for good, as the coordinator parks the runner after a cancel.
+		// Held, as the coordinator parks the runner after a cancel, until
+		// the test ends.
 		handle.RecordAbandoned()
-		select {}
+		<-unpark
 	}}
 	handle = prepareAbandonRun(t, runner, nil, "first", "second")
-	go ExecuteFromHandle(handle, nil)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		ExecuteFromHandle(handle, nil)
+	}()
+	// Registered after the session directory, so it runs before its removal.
+	t.Cleanup(func() {
+		close(unpark)
+		<-finished
+	})
 
 	<-started
 	if !handle.RequestAbandon() {
@@ -156,9 +166,6 @@ func TestCanceledRunRecordsOneAbandonedOutcomeWhereRunnerIsHeld(t *testing.T) {
 	}
 
 	assertAbandoned(t, handle.SessionDir)
-	if len(commands) != 1 {
-		t.Fatalf("commands run = %q, want only the canceled step", commands)
-	}
 }
 
 // A run canceled just as its last step finishes, before the runner could be
@@ -242,5 +249,34 @@ func TestAbandonWritesNothingWhenRunCannotBeClosed(t *testing.T) {
 	}
 	if closed, err := runlock.IsClosed(handle.SessionDir); err != nil || closed {
 		t.Fatalf("closed=%v err=%v, want the run left open", closed, err)
+	}
+}
+
+// When the run's state cannot be marked abandoned after it was closed, the
+// close is undone and nothing else is recorded: the run stays resumable
+// instead of being refused on resume while the run list offers it.
+func TestAbandonUndoesCloseWhenStateCannotBeMarked(t *testing.T) {
+	var handle *RunHandle
+	runner := &hookRunner{onShell: func(string) {
+		handle.RequestAbandon()
+		if err := os.WriteFile(filepath.Join(handle.SessionDir, "state.json"), []byte("not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		handle.RecordAbandoned()
+	}}
+	handle = prepareAbandonRun(t, runner, nil, "only")
+	ExecuteFromHandle(handle, nil)
+
+	if err := handle.AbandonErr(); err == nil {
+		t.Fatal("AbandonErr() = nil, want the failed state update reported")
+	}
+	if ends := topLevelRunEnds(t, handle.SessionDir); len(ends) != 0 {
+		t.Fatalf("top-level run_end events = %v, want none", ends)
+	}
+	if closed, err := runlock.IsClosed(handle.SessionDir); err != nil || closed {
+		t.Fatalf("closed=%v err=%v, want the close undone", closed, err)
+	}
+	if err := RefuseClosedResume(filepath.Join(handle.SessionDir, "state.json")); err != nil {
+		t.Fatalf("RefuseClosedResume() = %v, want the run still resumable", err)
 	}
 }
