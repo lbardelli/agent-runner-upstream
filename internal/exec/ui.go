@@ -95,7 +95,7 @@ func documentEvidence(path string, result model.UIStepResult) (map[string]any, e
 }
 
 func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- the workflow's declared document, used as named so it cannot be redirected.
 	if err != nil {
 		return "", err
 	}

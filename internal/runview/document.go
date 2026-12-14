@@ -164,7 +164,7 @@ func (m *Model) scrollToDocumentPreview() {
 // file as it goes. Memory stays within the preview cap whatever the file's
 // size.
 func readDocumentPreview(path string) (previewedDocument, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- the workflow's declared document, used as named so it cannot be redirected.
 	if err != nil {
 		return previewedDocument{}, err
 	}
@@ -214,7 +214,7 @@ func (m *Model) openDocumentInEditor() tea.Cmd {
 func documentEditorCommand(path string, getenv func(string) string) (*osexec.Cmd, bool) {
 	for _, key := range []string{"VISUAL", "EDITOR"} {
 		if editor := strings.TrimSpace(getenv(key)); editor != "" {
-			return osexec.Command("sh", "-c", editor+` "$@"`, editor, path), true
+			return osexec.Command("sh", "-c", editor+` "$@"`, editor, path), true // #nosec G204 -- runs the user's own $VISUAL/$EDITOR, as git does; the path is a positional argument, never shell text.
 		}
 	}
 	return nil, false
