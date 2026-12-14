@@ -173,13 +173,14 @@ func TestUIModelKeepsEachButtonLabelOnOneLine(t *testing.T) {
 		Actions: []model.UIAction{
 			{Label: "Continue", Outcome: "continue"},
 			{Label: "Save\nand   exit", Outcome: "save"},
+			{Label: "A:  Save   now", Outcome: "save_now"},
 			{Label: "A label much wider than twenty columns", Outcome: "long"},
 		},
 	})
 
 	view := tuistyle.Sanitize(m.View())
-	if !strings.Contains(view, "[ Continue ]  [ Save and exit ]") {
-		t.Fatalf("line breaks in a label should render as spaces, got:\n%s", view)
+	if !strings.Contains(view, "[ Continue ]  [ Save and   exit ]  [ A:  Save   now ]") {
+		t.Fatalf("labels should render as authored, with line breaks as spaces, got:\n%s", view)
 	}
 
 	m.SetWidth(20)

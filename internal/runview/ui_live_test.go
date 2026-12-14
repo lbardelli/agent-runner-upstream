@@ -479,8 +479,8 @@ func TestLiveUIRequestJKKeysScrollText(t *testing.T) {
 
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("k")})
 	m = updated.(*Model)
-	if m.detailOffset != before {
-		t.Fatalf("k should scroll live UI back up to offset %d, got %d", before, m.detailOffset)
+	if m.detailOffset != 0 {
+		t.Fatalf("k should scroll live UI back to top, got offset %d", m.detailOffset)
 	}
 }
 
@@ -837,7 +837,7 @@ func TestLiveUIRequestKeepsWideCharacterButtonsWholeInNarrowPane(t *testing.T) {
 	}
 }
 
-func TestLiveUIRequestShowsFocusedControlWhenFormBecomesVisible(t *testing.T) {
+func TestLiveUIRequestOpensFormAtTopAndEnterRevealsOffscreenFocus(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.TrueColor)
 	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
 
@@ -848,9 +848,12 @@ func TestLiveUIRequestShowsFocusedControlWhenFormBecomesVisible(t *testing.T) {
 	m := newTestModel(&Tree{Root: root}, FromLiveRun)
 	m.altScreen = true
 	m.running = true
-	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
+	m.followActive = true
+	m.followTail = true
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = updated.(*Model)
 
+	reply := make(chan model.UIStepResult, 1)
 	updated, _ = m.Update(&liverun.UIRequestMsg{
 		Request: model.UIStepRequest{
 			StepID: "intro-ui",
@@ -861,13 +864,12 @@ func TestLiveUIRequestShowsFocusedControlWhenFormBecomesVisible(t *testing.T) {
 				{Label: "Stop", Outcome: "stop"},
 			},
 		},
-		Reply: make(chan model.UIStepResult, 1),
+		Reply: reply,
 	})
 	m = updated.(*Model)
-	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
-		t.Fatalf("a newly opened form should show its focused Continue, got %q", seg)
-	}
+	assertFormAtTop(t, m, "a newly opened form")
 
+	// Every way back to the form shows it from the top as well.
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	m = updated.(*Model)
 	if got := m.selectedNode(); got != build {
@@ -875,17 +877,72 @@ func TestLiveUIRequestShowsFocusedControlWhenFormBecomesVisible(t *testing.T) {
 	}
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
 	m = updated.(*Model)
-	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
-		t.Fatalf("returning to the form's step should show its focused Continue, got %q", seg)
-	}
+	assertFormAtTop(t, m, "returning to the form's step")
 
-	// Scrolling the visible form stays the user's choice.
 	for i := 0; i < 100; i++ {
-		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 		m = updated.(*Model)
 	}
-	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "Continue") || !strings.Contains(view, "Intro") {
-		t.Fatalf("scrolling up should show the top of the form, got:\n%s", view)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	m = updated.(*Model)
+	assertFormAtTop(t, m, "jumping to the live step with l")
+
+	// The first Enter only brings the offscreen Continue into view.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*Model)
+	if len(reply) != 0 || m.liveUI == nil {
+		t.Fatal("enter on an offscreen focused action should not fire it")
+	}
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("enter should bring the focused Continue on screen, got %q", seg)
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	select {
+	case got := <-reply:
+		if got.Outcome != "continue" {
+			t.Fatalf("outcome = %q, want continue", got.Outcome)
+		}
+	default:
+		t.Fatal("enter on a visible focused action should fire it")
+	}
+}
+
+func TestLiveUIRequestEnterRevealsOffscreenFocusedOption(t *testing.T) {
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "pick-cli",
+		Title:  "Pick CLI",
+		Body:   strings.Repeat("A long explanation that fills the pane. ", 80),
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "CLI",
+			Options: []string{"claude", "codex"},
+		}},
+		Actions: []model.UIAction{{Label: "Continue", Outcome: "continue"}},
+	})
+	// The form opened at its top; shrinking the terminal keeps it there.
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(*Model)
+	assertFormAtTop(t, m, "a form resized before its focus was shown")
+
+	// Enter on the focused option would submit this single-input form.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*Model)
+	if m.liveUI == nil {
+		t.Fatal("enter on an offscreen focused option should not submit the form")
+	}
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "▶ claude") {
+		t.Fatalf("enter should bring the focused option on screen, got:\n%s", view)
+	}
+}
+
+// assertFormAtTop fails unless the live form shows its title.
+func assertFormAtTop(t *testing.T, m *Model, when string) {
+	t.Helper()
+	view := tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "Current form") || !strings.Contains(view, "A long explanation") {
+		t.Fatalf("%s should open at the form's title, got:\n%s", when, view)
 	}
 }
 

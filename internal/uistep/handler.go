@@ -309,8 +309,8 @@ func (m *Model) Render() (view string, focusedLine int) {
 	labels := make([]string, len(m.req.Actions))
 	for i, action := range m.req.Actions {
 		// A button always renders on one line, so line breaks in a label
-		// become spaces.
-		labels[i] = strings.Join(strings.Fields(tuistyle.Sanitize(action.Label)), " ")
+		// become spaces; the rest of the label renders as authored.
+		labels[i] = strings.ReplaceAll(tuistyle.Sanitize(action.Label), "\n", " ")
 	}
 	focusedAction, actionFocused := m.focusedActionIndex()
 	for _, row := range buttonRows(labels, contentWidth) {

@@ -152,9 +152,6 @@ type Model struct {
 	liveUI       *uistep.Model
 	liveUIStepID string
 	liveUIReply  chan<- model.UIStepResult
-	// liveUIShown records whether the live form was visible after the last
-	// update, so the form's focus is brought into view when it appears.
-	liveUIShown bool
 }
 
 // ResumeAgentCLI returns the agent CLI name captured from a ResumeMsg in
@@ -609,24 +606,6 @@ func (m *Model) hasLiveUpdates() bool {
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	next, cmd := m.update(msg)
-	m.revealLiveUIFocusOnShow()
-	return next, cmd
-}
-
-// revealLiveUIFocusOnShow brings the live form's focused control into view
-// when the form becomes visible: when it opens, or when the selection
-// returns to its step. Scrolling a form that stays visible is left to the
-// user.
-func (m *Model) revealLiveUIFocusOnShow() {
-	visible := m.liveUIVisible()
-	if visible && !m.liveUIShown {
-		m.scrollLiveUIFocusIntoView()
-	}
-	m.liveUIShown = visible
-}
-
-func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.handleWindowSize(msg)
@@ -725,7 +704,6 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleUIRequestMsg(msg *liverun.UIRequestMsg) (tea.Model, tea.Cmd) {
 	m.liveUI = uistep.NewModel(&msg.Request)
-	m.liveUIShown = false
 	m.liveUIStepID = msg.Request.StepID
 	m.liveUIReply = msg.Reply
 	m.refreshData()
@@ -733,6 +711,10 @@ func (m *Model) handleUIRequestMsg(msg *liverun.UIRequestMsg) (tea.Model, tea.Cm
 		m.applyAutoFollowToInProgress()
 	}
 	m.rebuildDetail()
+	if m.liveUIVisible() {
+		// A new form opens at its title so its introduction is read first.
+		m.detailOffset = 0
+	}
 	return m.handleShowTUIMsg()
 }
 
@@ -807,6 +789,12 @@ func (m *Model) handleLiveUIKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if !m.liveUI.HandlesKey(msg.String()) {
 		return m.handleKey(msg)
+	}
+	// Enter never operates a control the user cannot see: while the focused
+	// control is offscreen, Enter only scrolls it into view.
+	if msg.String() == "enter" && !m.liveUIFocusInView() {
+		m.scrollLiveUIFocusIntoView()
+		return m, nil
 	}
 
 	next, _ := m.liveUI.Update(msg)
@@ -889,6 +877,9 @@ func (m *Model) followLiveUI() {
 }
 
 func (m *Model) handleWindowSize(msg tea.WindowSizeMsg) {
+	// Keep a focused control the user could see on screen; a form still
+	// showing its introduction stays at its top.
+	keepFocusInView := m.liveUIFocusInView()
 	m.termWidth = msg.Width
 	m.termHeight = msg.Height
 	// A resize establishes a new layout measurement rather than preserving an
@@ -896,7 +887,9 @@ func (m *Model) handleWindowSize(msg tea.WindowSizeMsg) {
 	m.sidebarWidth = 0
 	lineCount := m.rebuildDetail()
 	m.clampDetailOffset(lineCount)
-	m.scrollLiveUIFocusIntoView()
+	if keepFocusInView {
+		m.scrollLiveUIFocusIntoView()
+	}
 }
 
 func (m *Model) handleOutputChunkMsg(msg liverun.OutputChunkMsg) {
@@ -1609,17 +1602,33 @@ func (m *Model) scrollLiveUIFocusIntoView() {
 	if !m.liveUIVisible() {
 		return
 	}
+	_, m.detailOffset = m.liveUIFocusOffsets()
+}
+
+// liveUIFocusInView reports whether the visible live form shows its focused
+// control.
+func (m *Model) liveUIFocusInView() bool {
+	if !m.liveUIVisible() {
+		return false
+	}
+	current, target := m.liveUIFocusOffsets()
+	return current == target
+}
+
+// liveUIFocusOffsets returns the detail offset in effect and the nearest
+// offset that shows the form's focused control. A control taller than the
+// viewport is shown from its first line.
+func (m *Model) liveUIFocusOffsets() (current, target int) {
 	lines, start, end := m.liveUIDetail(m.rightPaneWidth())
 	height := m.bodyHeight()
-	offset := min(m.detailOffset, max(0, len(lines)-height))
+	current = min(m.detailOffset, max(0, len(lines)-height))
 	switch {
-	case start < offset:
-		m.detailOffset = start
-	case end >= offset+height:
-		m.detailOffset = min(end-height+1, start)
-	default:
-		m.detailOffset = offset
+	case start < current:
+		return current, start
+	case end >= current+height:
+		return current, min(end-height+1, start)
 	}
+	return current, current
 }
 
 // rightPaneWidth estimates the right-pane width for selected-detail line
