@@ -237,6 +237,58 @@ A UI step with `actions` and no `inputs` SHALL render its actions as the only in
 - **WHEN** a UI step declares actions but no inputs (e.g., the welcome screen)
 - **THEN** the rendered screen SHALL present the actions as the only interactive elements and existing welcome-screen behavior SHALL be preserved
 
+### Requirement: Document approval
+
+A `mode: ui` step MAY declare `document`, an interpolated path to the file the step asks the user to approve. A step that declares `document` SHALL declare an action whose outcome is `approve`; validation SHALL reject it otherwise, and SHALL reject `document` on any step that is not a UI step. At execution the path SHALL resolve against the run's working directory when relative, and SHALL otherwise be used exactly as interpolated, neither trimmed nor cleaned; displays SHALL sanitize it. The step SHALL fail without showing its form when the file does not exist. The form SHALL name the document above its actions.
+
+When the step resolves, its `step_end` audit event SHALL record `document` (the absolute path) and `document_sha256` alongside `ui_outcome`. `document_sha256` SHALL be the SHA-256 of the revision the preview showed when the step is approved while the preview is shown, and of the file's content when the decision was made otherwise. When the file cannot be read at that point, an approval SHALL fail the step, and any other decision, including a cancel, SHALL be recorded without `document_sha256`.
+
+While a document approval is pending in the live run view, whichever row is selected:
+
+- `a` SHALL resolve the step with outcome `approve`, whichever form control has focus.
+- `p` SHALL select the approval step and show the document's text below the form, scrolled into view, and a second `p` SHALL hide it.
+- `o` SHALL open the document in `$VISUAL`, else `$EDITOR`, read by the shell so that quoting and arguments are kept, and return to the run view when the editor exits, refreshing a shown preview and bringing it into view. Without either variable it SHALL leave the step pending and say how to set one.
+
+While the preview is shown, every way of approving (`a`, or the form's Approve button) SHALL first check the file against the preview. When the file has changed or cannot be read, the step SHALL stay pending, the preview SHALL reload when the file can be read and be brought into view, selecting the approval step and scrolling to it, and the run view SHALL say why.
+
+The help bar SHALL show these keys only while a document approval is pending. Neither `p` nor `o` SHALL resolve the step.
+
+#### Scenario: Document without approve action rejected
+- **WHEN** a UI step declares `document` and no action with outcome `approve`
+- **THEN** validation fails with an error naming `document` and the `approve` outcome
+
+#### Scenario: Missing document fails the step
+- **WHEN** a UI step's `document` resolves to a path that does not exist
+- **THEN** the step fails with an error naming the path and the form is not shown
+
+#### Scenario: One key approves from another row
+- **WHEN** a document approval is pending, another row is selected, and the user presses `a`
+- **THEN** the step resolves with outcome `approve` and the run continues
+
+#### Scenario: Preview before approving
+- **WHEN** a document approval is pending and the user presses `p`
+- **THEN** the approval step is selected, the document's text shows below the form, and the step stays pending
+
+#### Scenario: Changed document refused from another row
+- **WHEN** the preview is shown, another row is selected, the document changes, and the user presses `a`
+- **THEN** the step stays pending, the approval step is selected with the reloaded preview in view, and the run view says the document changed
+
+#### Scenario: Approval recorded against the approved revision
+- **WHEN** the user edits the document while the step waits and then approves it
+- **THEN** the `step_end` event records `ui_outcome: approve`, the document's path, and the SHA-256 of the edited content
+
+#### Scenario: Approval refused for a revision the preview did not show
+- **WHEN** the preview is shown, the file changes on disk, and the user approves
+- **THEN** the step stays pending, the preview shows the changed file with a notice, and approving again records the SHA-256 of the changed file
+
+#### Scenario: Reject recorded when the document is gone
+- **WHEN** the document is removed while the step waits and the user rejects or cancels
+- **THEN** the decision is recorded without `document_sha256` and the step does not fail
+
+#### Scenario: Form without a document has no approve key
+- **WHEN** a UI step without `document` is pending and the user presses `a`
+- **THEN** the step stays pending and the help bar does not offer `a approve`
+
 ### Requirement: Live run-view navigation remains available during UI steps
 
 When a `mode: ui` step is rendered inside the live run view, it SHALL NOT behave as a modal that blocks workflow-tree navigation. The user SHALL be able to select another real tree row while the UI step remains pending. Navigating away SHALL pause active-step auto-follow, preserve the active ancestry whenever it remains inside the current manual scope, and show ordinary selected detail for the chosen row.

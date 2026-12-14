@@ -108,6 +108,9 @@ type UIAction struct {
 	Outcome string `yaml:"outcome" json:"outcome"`
 }
 
+// UIApproveOutcome is the action outcome that approves a UI step's document.
+const UIApproveOutcome = "approve"
+
 type UIInput struct {
 	Kind    string   `yaml:"kind" json:"kind"`
 	ID      string   `yaml:"id" json:"id"`
@@ -125,12 +128,19 @@ type UIStepRequest struct {
 	Body       string
 	Actions    []UIAction
 	Inputs     []UIInput
+	// Document is the absolute path of the document awaiting approval, or
+	// empty when the step approves no document.
+	Document string
 }
 
 type UIStepResult struct {
 	Outcome  string
 	Inputs   map[string]string
 	Canceled bool
+	// DocumentSHA256 is the hash of the document revision the UI showed and
+	// checked before approving it. Empty leaves the executor to hash the file
+	// as it is when the decision arrives.
+	DocumentSHA256 string
 }
 
 // Validate checks that a Loop has valid field combinations.
@@ -195,6 +205,7 @@ type Step struct {
 	Steps          []Step            `yaml:"steps,omitempty" json:"steps,omitempty"`
 	Title          string            `yaml:"title,omitempty" json:"title,omitempty"`
 	Body           string            `yaml:"body,omitempty" json:"body,omitempty"`
+	Document       string            `yaml:"document,omitempty" json:"document,omitempty"`
 	Actions        []UIAction        `yaml:"actions,omitempty" json:"actions,omitempty"`
 	Inputs         []UIInput         `yaml:"inputs,omitempty" json:"inputs,omitempty"`
 	OutcomeCapture string            `yaml:"outcome_capture,omitempty" json:"outcome_capture,omitempty"`
@@ -613,7 +624,7 @@ func (s *Step) validateUIFields(isUI bool) error {
 		return fmt.Errorf(`"outcome_capture" name %q is reserved`, IntakeHandoffVar)
 	}
 	if !isUI {
-		if s.Title != "" || s.Body != "" || len(s.Actions) > 0 || len(s.Inputs) > 0 {
+		if s.Title != "" || s.Body != "" || s.Document != "" || len(s.Actions) > 0 || len(s.Inputs) > 0 {
 			return fmt.Errorf(`ui fields are only allowed on ui steps`)
 		}
 		return nil
@@ -633,6 +644,11 @@ func (s *Step) validateUIFields(isUI bool) error {
 
 	if err := validateUIActions(s.Actions); err != nil {
 		return err
+	}
+	// A document approval's "approve" action is what the run view's approve
+	// key fires.
+	if s.Document != "" && !slices.ContainsFunc(s.Actions, func(a UIAction) bool { return a.Outcome == UIApproveOutcome }) {
+		return fmt.Errorf(`"document" requires an action with outcome %q`, UIApproveOutcome)
 	}
 	return validateUIInputs(s.Inputs)
 }

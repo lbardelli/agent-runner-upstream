@@ -87,6 +87,30 @@ func TestView_FailedRunShowsFailureReasonBelowBreadcrumb(t *testing.T) {
 	}
 }
 
+func TestView_FailedRunReasonSanitizesTheStepError(t *testing.T) {
+	// A document path is used as named, so an escape sequence in a file name
+	// reaches the step's error.
+	root := &StepNode{ID: "gate", Type: NodeRoot, Status: StatusFailed}
+	approval := &StepNode{
+		ID:           "approve-brief",
+		Type:         NodeUI,
+		Status:       StatusFailed,
+		Parent:       root,
+		ErrorMessage: "document /runs/\x1b]0;retitled\x07brief.md: no such file or directory",
+	}
+	root.Children = []*StepNode{approval}
+	m := newTestModel(&Tree{Root: root}, FromList)
+	m.rebuildDetail()
+
+	view := m.View()
+	if !strings.Contains(tuistyle.Sanitize(view), "reason: approve-brief failed: document /runs/") {
+		t.Fatalf("view should show the failure reason, got:\n%s", view)
+	}
+	if strings.Contains(view, "\x1b]0;") || strings.Contains(view, "\x07") {
+		t.Fatalf("the failure reason passed the error's escape sequence to the terminal:\n%q", view)
+	}
+}
+
 func TestView_FailedActiveRunHidesDebugHint(t *testing.T) {
 	root := &StepNode{ID: "build", Type: NodeRoot, Status: StatusFailed, ErrorMessage: "compile failed"}
 	m := newTestModel(&Tree{Root: root}, FromList)

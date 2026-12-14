@@ -206,6 +206,35 @@ UI steps render inside the live run TUI.
 
 `capture` stores UI inputs as a map. `outcome_capture` stores the selected action outcome as a string. UI steps require a TTY.
 
+### Document approvals
+
+A UI step that asks the user to sign off on a file names it with `document`. The step must also have an action whose outcome is `approve`.
+
+```yaml
+- id: approve-brief
+  mode: ui
+  title: "Approve the brief"
+  document: "{{brief_path}}"
+  actions:
+    - label: "Approve"
+      outcome: approve
+    - label: "Reject"
+      outcome: reject
+  outcome_capture: decision
+```
+
+`document` is interpolated. A relative path resolves against the run's working directory. The path is otherwise used exactly as interpolated: surrounding whitespace is kept, and `..` is left for the file system to resolve. The step fails if the file does not exist.
+
+While the run waits on the approval, these keys work from any row of the live run view:
+
+- `a` approves.
+- `p` shows the document below the form, or hides it again.
+- `o` opens the document in `$VISUAL`, or `$EDITOR` if `$VISUAL` is not set. The shell reads the variable, so it can quote a path that has spaces and carry arguments such as `code -w`. The run view comes back when the editor exits, with a shown preview reloaded and in view.
+
+While the preview is shown, an approval is checked against it: if the file has changed since the preview was read, the run view selects the approval step, scrolls to the reloaded preview and asks you to approve again instead of approving.
+
+The step's `step_end` audit event records `document` (the absolute path) and `document_sha256` next to `ui_outcome`. The hash is of the revision the preview showed when you approved with the preview open, and of the file when the decision was made otherwise. If the file can no longer be read, an approval fails the step, while any other decision is still recorded, without a hash.
+
 ## Loops
 
 Counted loop:

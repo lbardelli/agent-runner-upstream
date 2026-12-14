@@ -241,17 +241,66 @@ func (m *Model) EnterAction() (int, bool) {
 
 func (m *Model) handleEnter() (tea.Model, tea.Cmd) {
 	if idx, ok := m.EnterAction(); ok {
-		m.result = model.UIStepResult{
-			Outcome: m.req.Actions[idx].Outcome,
-			Inputs:  m.selectedInputs(),
-		}
-		m.done = true
+		m.fire(idx)
 		return m, tea.Quit
 	}
 	if _, ok := m.focusedInputIndex(); ok {
 		m.moveFocus(1)
 	}
 	return m, nil
+}
+
+func (m *Model) fire(action int) {
+	m.result = model.UIStepResult{
+		Outcome: m.req.Actions[action].Outcome,
+		Inputs:  m.selectedInputs(),
+	}
+	m.done = true
+}
+
+// Document returns the path of the document the form asks to approve, or
+// empty when it approves none.
+func (m *Model) Document() string {
+	return m.req.Document
+}
+
+// IsDocumentApproval reports whether the form approves a document through
+// an "approve" action.
+func (m *Model) IsDocumentApproval() bool {
+	_, ok := m.approveAction()
+	return ok
+}
+
+func (m *Model) approveAction() (int, bool) {
+	if m.req.Document == "" {
+		return 0, false
+	}
+	for i, action := range m.req.Actions {
+		if action.Outcome == model.UIApproveOutcome {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// EnterApproves reports whether Enter, in the current state, fires a document
+// approval's "approve" action.
+func (m *Model) EnterApproves() bool {
+	enter, ok := m.EnterAction()
+	approve, isApproval := m.approveAction()
+	return ok && isApproval && enter == approve
+}
+
+// Approve fires a document approval's "approve" action whatever control has
+// focus. It reports false, leaving the form open, when the form is not a
+// document approval.
+func (m *Model) Approve() bool {
+	idx, ok := m.approveAction()
+	if !ok {
+		return false
+	}
+	m.fire(idx)
+	return true
 }
 
 func (m *Model) selectedInputs() map[string]string {
@@ -294,6 +343,10 @@ func (m *Model) Render() (view string, layout Layout) {
 	if m.req.Body != "" {
 		b.WriteString(renderBody(m.req.Body, contentWidth))
 		b.WriteString("\n\n")
+	}
+
+	if m.req.Document != "" {
+		fmt.Fprintf(&b, "%s %s\n\n", inputPromptStyle.Render("Document:"), tuistyle.Sanitize(m.req.Document))
 	}
 
 	for idx, input := range m.req.Inputs {

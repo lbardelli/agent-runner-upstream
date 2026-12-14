@@ -539,6 +539,32 @@ func TestStepSchemaOnboardingPrimitives(t *testing.T) {
 		}
 	})
 
+	t.Run("accepts a document approval with an approve action", func(t *testing.T) {
+		s := validUI()
+		s.Document = "{{artifact}}"
+		s.Actions = []UIAction{{Label: "Approve", Outcome: UIApproveOutcome}, {Label: "Reject", Outcome: "reject"}}
+		if err := s.Validate(nil); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects a document without an approve action", func(t *testing.T) {
+		s := validUI()
+		s.Document = "brief.md"
+		err := s.Validate(nil)
+		if err == nil || !strings.Contains(err.Error(), `"document"`) || !strings.Contains(err.Error(), `"approve"`) {
+			t.Fatalf("expected document requires approve action error, got %v", err)
+		}
+	})
+
+	t.Run("rejects document outside ui steps", func(t *testing.T) {
+		s := Step{ID: "shell", Command: "echo hi", Document: "brief.md"}
+		err := s.Validate(nil)
+		if err == nil || !strings.Contains(err.Error(), "ui steps") {
+			t.Fatalf("expected ui-only field error, got %v", err)
+		}
+	})
+
 	t.Run("rejects hyphenated single select kind", func(t *testing.T) {
 		s := validUI()
 		s.Inputs = []UIInput{{Kind: "single-select", ID: "adapter", Prompt: "Adapter", Options: []string{"claude"}}}

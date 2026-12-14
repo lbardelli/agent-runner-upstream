@@ -1,7 +1,12 @@
 package exec
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -17,12 +22,12 @@ func ExecuteUIStep(step *model.Step, ctx *model.ExecutionContext, log Logger) (S
 
 	if ctx.ExternalUser != nil {
 		err := fmt.Errorf("UI steps are not supported in external-user mode")
-		emitUIEnd(ctx, prefix, startTime, step, "failed", "", err)
+		emitUIEnd(ctx, prefix, startTime, step, "failed", "", nil, err)
 		return OutcomeFailed, err
 	}
 	request, err := buildUIRequest(step, ctx)
 	if err != nil {
-		emitUIEnd(ctx, prefix, startTime, step, "failed", "", err)
+		emitUIEnd(ctx, prefix, startTime, step, "failed", "", nil, err)
 		return OutcomeFailed, err
 	}
 	request.StepPrefix = prefix
@@ -31,15 +36,22 @@ func ExecuteUIStep(step *model.Step, ctx *model.ExecutionContext, log Logger) (S
 		result, err = ctx.UIStepHandler(&request)
 	} else {
 		err := fmt.Errorf("UI steps require a TTY")
-		emitUIEnd(ctx, prefix, startTime, step, "failed", "", err)
+		emitUIEnd(ctx, prefix, startTime, step, "failed", "", nil, err)
 		return OutcomeFailed, err
 	}
 	if err != nil {
-		emitUIEnd(ctx, prefix, startTime, step, "failed", "", err)
+		emitUIEnd(ctx, prefix, startTime, step, "failed", "", nil, err)
+		return OutcomeFailed, err
+	}
+	// The document may have been edited while the step waited, so the
+	// decision is recorded against the revision present when it was made.
+	document, err := documentEvidence(request.Document, result)
+	if err != nil {
+		emitUIEnd(ctx, prefix, startTime, step, "failed", "", nil, err)
 		return OutcomeFailed, err
 	}
 	if result.Canceled {
-		emitUIEnd(ctx, prefix, startTime, step, string(OutcomeAborted), result.Outcome, nil)
+		emitUIEnd(ctx, prefix, startTime, step, string(OutcomeAborted), result.Outcome, document, nil)
 		return OutcomeAborted, nil
 	}
 	if step.OutcomeCapture != "" {
@@ -53,14 +65,55 @@ func ExecuteUIStep(step *model.Step, ctx *model.ExecutionContext, log Logger) (S
 		recordPullRequestCapture(ctx, step.ID, step.Capture, value)
 	}
 	log.Printf("  ui outcome: %s\n", result.Outcome)
-	emitUIEnd(ctx, prefix, startTime, step, "success", result.Outcome, nil)
+	emitUIEnd(ctx, prefix, startTime, step, "success", result.Outcome, document, nil)
 	return OutcomeSuccess, nil
 }
 
-func emitUIEnd(ctx *model.ExecutionContext, prefix string, startTime time.Time, step *model.Step, outcome, uiOutcome string, err error) {
+// documentEvidence identifies a UI step's document for the audit log by path
+// and content hash: the hash of the revision the UI checked, else of the file
+// now. It returns nil when the step names no document. Only an approval
+// needs the hash: any other decision is recorded without it when the file
+// cannot be read.
+func documentEvidence(path string, result model.UIStepResult) (map[string]any, error) {
+	if path == "" {
+		return nil, nil
+	}
+	evidence := map[string]any{"document": path}
+	if result.DocumentSHA256 != "" {
+		evidence["document_sha256"] = result.DocumentSHA256
+		return evidence, nil
+	}
+	sum, err := hashFile(path)
+	if err != nil {
+		if !result.Canceled && result.Outcome == model.UIApproveOutcome {
+			return nil, fmt.Errorf("document %s: %w", path, err)
+		}
+		return evidence, nil
+	}
+	evidence["document_sha256"] = sum
+	return evidence, nil
+}
+
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path) // #nosec G304 -- the workflow's declared document, used as named so it cannot be redirected.
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func emitUIEnd(ctx *model.ExecutionContext, prefix string, startTime time.Time, step *model.Step, outcome, uiOutcome string, document map[string]any, err error) {
 	data := map[string]any{}
 	if uiOutcome != "" {
 		data["ui_outcome"] = uiOutcome
+	}
+	for key, value := range document {
+		data[key] = value
 	}
 	if err != nil {
 		data["error"] = err.Error()
@@ -108,7 +161,46 @@ func buildUIRequest(step *model.Step, ctx *model.ExecutionContext) (model.UIStep
 		}
 		actions[i] = model.UIAction{Label: textfmt.StripANSI(label), Outcome: action.Outcome}
 	}
-	return model.UIStepRequest{StepID: step.ID, Title: title, Body: body, Actions: actions, Inputs: inputs}, nil
+	document, err := resolveUIDocument(step, ctx)
+	if err != nil {
+		return model.UIStepRequest{}, err
+	}
+	return model.UIStepRequest{StepID: step.ID, Title: title, Body: body, Document: document, Actions: actions, Inputs: inputs}, nil
+}
+
+// resolveUIDocument interpolates a UI step's document and resolves a relative
+// path against the run's working directory. The path is used as named, never
+// trimmed or cleaned, so it cannot come to name a different file; displays
+// sanitize it. The document must exist: a missing file cannot be offered for
+// approval.
+func resolveUIDocument(step *model.Step, ctx *model.ExecutionContext) (string, error) {
+	if step.Document == "" {
+		return "", nil
+	}
+	path, err := textfmt.InterpolateTyped(step.Document, ctx.Params, ctx.CapturedVariables, ctx.BuiltinVarsForStep(step.ID))
+	if err != nil {
+		return "", fmt.Errorf("document: %w", err)
+	}
+	if path == "" {
+		return "", fmt.Errorf("document: resolved to an empty path")
+	}
+	if !filepath.IsAbs(path) {
+		dir := ctx.WorkingDir
+		if dir == "" {
+			if dir, err = os.Getwd(); err != nil {
+				return "", fmt.Errorf("document %s: %w", path, err)
+			}
+		}
+		path = dir + string(filepath.Separator) + path
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("document %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("document %s: not a regular file", path)
+	}
+	return path, nil
 }
 
 func resolveUIOptions(options []string, ctx *model.ExecutionContext) ([]string, error) {

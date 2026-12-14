@@ -2,10 +2,14 @@ package runview
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +17,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/google/go-cmp/cmp"
 	"github.com/muesli/termenv"
 
 	iexec "github.com/codagent/agent-runner/internal/exec"
@@ -1670,5 +1675,442 @@ func TestLiveFollowRepairRecoveryCollapsesToCheckAndMovesOn(t *testing.T) {
 	joined := strings.Join(rows, "\n")
 	if strings.Contains(joined, "attempt 1") || strings.Contains(joined, "rerun 1") {
 		t.Fatalf("attempt children stayed expanded after recovery:\n%s", joined)
+	}
+}
+
+// documentApprovalModel opens a document approval in a live run, then
+// selects the step before it, so the approval is pending but not visible.
+func documentApprovalModel(t *testing.T, document, body string) (*Model, chan model.UIStepResult, *StepNode) {
+	t.Helper()
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	draft := &StepNode{ID: "draft", Type: NodeShell, Status: StatusSuccess, Parent: root}
+	approval := &StepNode{ID: "approve-brief", Type: NodeUI, Status: StatusInProgress, Parent: root}
+	root.Children = []*StepNode{draft, approval}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.altScreen = true
+	m.running = true
+	m.followActive = true
+	m.followTail = true
+
+	reply := make(chan model.UIStepResult, 1)
+	updated, _ := m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID:   "approve-brief",
+			Title:    "Approve the brief",
+			Body:     body,
+			Document: document,
+			Actions: []model.UIAction{
+				{Label: "Reject", Outcome: "reject"},
+				{Label: "Approve", Outcome: model.UIApproveOutcome},
+			},
+		},
+		Reply: reply,
+	})
+	m = updated.(*Model)
+	if m.selectedNode() != approval {
+		t.Fatalf("setup: selected %v, want the approval step", m.selectedNode())
+	}
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyUp})
+	if m.selectedNode() != draft {
+		t.Fatalf("setup: selected %v, want draft", m.selectedNode())
+	}
+	return m, reply, approval
+}
+
+func pressKey(m *Model, key tea.KeyMsg) *Model {
+	updated, _ := m.Update(key)
+	return updated.(*Model)
+}
+
+func runeKey(r rune) tea.KeyMsg {
+	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}
+}
+
+func writeDocument(t *testing.T, text string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "brief.md")
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLiveDocumentApprovalApprovesWithOneKeyFromAnyRow(t *testing.T) {
+	m, reply, _ := documentApprovalModel(t, writeDocument(t, "brief\n"), "")
+
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "a approve") {
+		t.Fatalf("a pending approval should advertise its approve key on any row:\n%s", view)
+	}
+
+	m = pressKey(m, runeKey('a'))
+
+	select {
+	case got := <-reply:
+		if got.Outcome != model.UIApproveOutcome {
+			t.Fatalf("outcome = %q, want approve even though Reject is the focused button", got.Outcome)
+		}
+	default:
+		t.Fatal("a should approve the pending document")
+	}
+	if m.liveUI != nil {
+		t.Fatal("live UI state should clear after approval")
+	}
+	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "a approve") {
+		t.Fatalf("approve key should leave the help once the approval resolves:\n%s", view)
+	}
+}
+
+func TestLiveUIRequestWithoutDocumentHasNoApproveKey(t *testing.T) {
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID:  "pick",
+		Title:   "Pick",
+		Actions: []model.UIAction{{Label: "Approve", Outcome: model.UIApproveOutcome}},
+	})
+	reply := make(chan model.UIStepResult, 1)
+	m.liveUIReply = reply
+
+	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "a approve") || strings.Contains(view, "p preview") {
+		t.Fatalf("a form without a document should not advertise approval keys:\n%s", view)
+	}
+	m = pressKey(m, runeKey('a'))
+	select {
+	case got := <-reply:
+		t.Fatalf("a resolved a form without a document: %+v", got)
+	default:
+	}
+	if m.liveUI == nil {
+		t.Fatal("form without a document should stay pending")
+	}
+}
+
+func TestLiveDocumentApprovalPreviewShowsDocumentBesideForm(t *testing.T) {
+	doc := writeDocument(t, "# Brief\n\nShip the approve key.\n")
+	m, reply, approval := documentApprovalModel(t, doc, "")
+
+	m = pressKey(m, runeKey('p'))
+
+	if m.selectedNode() != approval {
+		t.Fatalf("preview should select the approval step, got %v", m.selectedNode())
+	}
+	view := tuistyle.Sanitize(m.View())
+	// The temporary path wraps in the pane, so only its file name is checked.
+	for _, want := range []string{"Document:", "brief.md", "Document preview", "Ship the approve key.", "p hide preview", "a approve"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("preview view missing %q:\n%s", want, view)
+		}
+	}
+	if strings.Index(view, "Current form") > strings.Index(view, "Document preview") {
+		t.Fatalf("preview should follow the form, not displace it:\n%s", view)
+	}
+
+	m = pressKey(m, runeKey('p'))
+	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "Ship the approve key.") || !strings.Contains(view, "p preview") {
+		t.Fatalf("second p should hide the preview:\n%s", view)
+	}
+	select {
+	case got := <-reply:
+		t.Fatalf("previewing resolved the approval: %+v", got)
+	default:
+	}
+}
+
+func TestLiveDocumentApprovalPreviewScrollsBelowATallForm(t *testing.T) {
+	evidence := strings.Repeat("- evidence line\n", 80)
+	m, _, _ := documentApprovalModel(t, writeDocument(t, "Ship the approve key.\n"), evidence)
+
+	m = pressKey(m, runeKey('p'))
+
+	view := tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "Document preview") || !strings.Contains(view, "Ship the approve key.") {
+		t.Fatalf("preview below a tall form should be scrolled into view:\n%s", view)
+	}
+}
+
+func TestLiveDocumentApprovalPreviewReloadsIntoViewAfterEditor(t *testing.T) {
+	t.Setenv("VISUAL", "true")
+	doc := writeDocument(t, "first draft\n")
+	m, _, approval := documentApprovalModel(t, doc, "")
+	// The editor is opened from another row, where the open preview is
+	// off screen.
+	m = pressKey(pressKey(m, runeKey('p')), tea.KeyMsg{Type: tea.KeyUp})
+
+	updated, cmd := m.Update(runeKey('o'))
+	m = updated.(*Model)
+	if cmd == nil {
+		t.Fatal("o should hand the terminal to the editor")
+	}
+	if err := os.WriteFile(doc, []byte("edited in the editor\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	updated, _ = m.Update(documentEditorClosedMsg{})
+	m = updated.(*Model)
+
+	if m.selectedNode() != approval {
+		t.Fatalf("the refreshed preview should select the approval step, got %v", m.selectedNode())
+	}
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "edited in the editor") || strings.Contains(view, "first draft") {
+		t.Fatalf("preview should show the document as the editor left it:\n%s", view)
+	}
+}
+
+func TestLiveDocumentApprovalOpenWithoutEditorExplainsWhy(t *testing.T) {
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", "")
+	m, _, _ := documentApprovalModel(t, writeDocument(t, "brief\n"), "")
+
+	updated, cmd := m.Update(runeKey('o'))
+	m = updated.(*Model)
+
+	if cmd != nil {
+		t.Fatal("o without an editor should not start a process")
+	}
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "$EDITOR") {
+		t.Fatalf("o without an editor should say how to set one:\n%s", view)
+	}
+}
+
+func TestLiveDocumentApprovalNoticeSanitizesTheDocumentPath(t *testing.T) {
+	// The path is used as named, so a terminal escape in a file name reaches
+	// the error the notice shows.
+	name := "\x1b]0;retitled\x07brief.md"
+	missing := filepath.Join(t.TempDir(), name)
+	m, _, _ := documentApprovalModel(t, missing, "")
+
+	m = pressKey(m, runeKey('p'))
+
+	view := m.View()
+	if !strings.Contains(view, "cannot preview document") {
+		t.Fatalf("a failed preview should say why:\n%s", view)
+	}
+	if strings.Contains(view, "\x1b]0;") || strings.Contains(view, "\x07") {
+		t.Fatalf("the notice passed the path's escape sequence to the terminal:\n%q", view)
+	}
+}
+
+func TestDocumentEditorCommandRunsVisualElseEditorWithQuotedArguments(t *testing.T) {
+	visual, visualArgs := recordingEditor(t)
+	editor, editorArgs := recordingEditor(t)
+	doc := "/work/my brief.md"
+	env := map[string]string{"VISUAL": "'" + visual + "' --wait", "EDITOR": "'" + editor + "'"}
+	run := func() {
+		t.Helper()
+		cmd, ok := documentEditorCommand(doc, func(key string) string { return env[key] })
+		if !ok {
+			t.Fatal("documentEditorCommand() found no editor")
+		}
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("editor command failed: %v", err)
+		}
+	}
+
+	run()
+	if diff := cmp.Diff([]string{"--wait", doc}, waitForEditorArgs(t, visualArgs)); diff != "" {
+		t.Fatalf("$VISUAL args mismatch (-want +got):\n%s", diff)
+	}
+	if _, err := os.Stat(editorArgs); !os.IsNotExist(err) {
+		t.Fatalf("$EDITOR ran although $VISUAL is set: %v", err)
+	}
+
+	delete(env, "VISUAL")
+	run()
+	if diff := cmp.Diff([]string{doc}, waitForEditorArgs(t, editorArgs)); diff != "" {
+		t.Fatalf("$EDITOR fallback args mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestLiveDocumentApprovalOpenLaunchesTheConfiguredEditor(t *testing.T) {
+	editor, args := recordingEditor(t)
+	t.Setenv("VISUAL", "'"+editor+"' --wait")
+	doc := writeDocument(t, "brief\n")
+	m, _, _ := documentApprovalModel(t, doc, "")
+
+	p := tea.NewProgram(m, tea.WithInput(strings.NewReader("")), tea.WithOutput(io.Discard), tea.WithoutRenderer(), tea.WithoutSignalHandler())
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Run()
+		done <- err
+	}()
+	p.Send(runeKey('o'))
+	got := waitForEditorArgs(t, args)
+	p.Quit()
+	if err := <-done; err != nil {
+		t.Fatalf("run view program failed: %v", err)
+	}
+
+	if diff := cmp.Diff([]string{"--wait", doc}, got); diff != "" {
+		t.Fatalf("o should open the document in $VISUAL (-want +got):\n%s", diff)
+	}
+}
+
+// recordingEditor writes an editor script, in a directory whose name has a
+// space, that records its arguments one per line. It returns the script and
+// the path of the record.
+func recordingEditor(t *testing.T) (script, record string) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "my editor")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script = filepath.Join(dir, "edit.sh")
+	record = filepath.Join(dir, "args")
+	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q && mv %q %q\n", record+".tmp", record+".tmp", record)
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return script, record
+}
+
+func waitForEditorArgs(t *testing.T, record string) []string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		data, err := os.ReadFile(record)
+		if err == nil {
+			return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the editor was not launched: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestLiveDocumentApprovalRefusesARevisionThePreviewDidNotShow(t *testing.T) {
+	enter := func(m *Model) *Model { return pressKey(m, tea.KeyMsg{Type: tea.KeyEnter}) }
+	tests := []struct {
+		name    string
+		body    string
+		focus   func(*testing.T, *Model) *Model
+		approve func(*Model) *Model
+		// reapprove approves the refreshed preview; nil means approve.
+		reapprove func(*Model) *Model
+	}{
+		{
+			name:    "a key",
+			focus:   func(_ *testing.T, m *Model) *Model { return m },
+			approve: func(m *Model) *Model { return pressKey(m, runeKey('a')) },
+		},
+		{
+			// The preview stays open but off screen on another row, so the
+			// refreshed revision must be brought into view.
+			name:    "a key from another row",
+			focus:   func(_ *testing.T, m *Model) *Model { return pressKey(m, tea.KeyMsg{Type: tea.KeyUp}) },
+			approve: func(m *Model) *Model { return pressKey(m, runeKey('a')) },
+		},
+		{
+			name:    "Approve button",
+			focus:   func(_ *testing.T, m *Model) *Model { return pressKey(m, tea.KeyMsg{Type: tea.KeyRight}) },
+			approve: enter,
+		},
+		{
+			// The pane is scrolled up until the preview below the focused
+			// button is off screen. After the refusal the preview is in
+			// view and the button is not, so Enter first scrolls back to it.
+			name:      "Approve button above the preview",
+			body:      strings.Repeat("- evidence line\n", 80),
+			focus:     scrollPreviewBelowTheApproveButton,
+			approve:   enter,
+			reapprove: func(m *Model) *Model { return enter(enter(m)) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := writeDocument(t, "first draft\n")
+			m, reply, approval := documentApprovalModel(t, doc, tt.body)
+			m = tt.focus(t, pressKey(m, runeKey('p')))
+			if err := os.WriteFile(doc, []byte("changed on disk\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			m = tt.approve(m)
+			select {
+			case got := <-reply:
+				t.Fatalf("approved a revision the preview did not show: %+v", got)
+			default:
+			}
+			if m.selectedNode() != approval {
+				t.Fatalf("a refused approval should select the approval step, got %v", m.selectedNode())
+			}
+			view := tuistyle.Sanitize(m.View())
+			for _, want := range []string{"changed on disk", "changed since"} {
+				if !strings.Contains(view, want) {
+					t.Fatalf("a refused approval should bring the refreshed preview into view and say why; missing %q:\n%s", want, view)
+				}
+			}
+			if strings.Contains(view, "first draft") {
+				t.Fatalf("the preview should no longer show the old revision:\n%s", view)
+			}
+
+			if tt.reapprove == nil {
+				tt.reapprove = tt.approve
+			}
+			tt.reapprove(m)
+			want := sha256.Sum256([]byte("changed on disk\n"))
+			select {
+			case got := <-reply:
+				if got.Outcome != model.UIApproveOutcome || got.DocumentSHA256 != hex.EncodeToString(want[:]) {
+					t.Fatalf("result = %+v, want approve of the refreshed revision %x", got, want)
+				}
+			default:
+				t.Fatal("approving the refreshed preview should resolve the step")
+			}
+		})
+	}
+}
+
+// scrollPreviewBelowTheApproveButton focuses the Approve button, then
+// scrolls up until the preview's text is below the pane and only the form is
+// on screen.
+func scrollPreviewBelowTheApproveButton(t *testing.T, m *Model) *Model {
+	t.Helper()
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyRight})
+	for range 100 {
+		if !strings.Contains(tuistyle.Sanitize(m.View()), "first draft") {
+			break
+		}
+		m = pressKey(m, runeKey('k'))
+	}
+	view := tuistyle.Sanitize(m.View())
+	if strings.Contains(view, "first draft") || !strings.Contains(view, "Reject") {
+		t.Fatalf("setup: want the buttons on screen and the preview text below the pane:\n%s", view)
+	}
+	return m
+}
+
+func TestLiveDocumentApprovalPreviewScrollIgnoresFormTextLikeItsLabel(t *testing.T) {
+	body := "Document preview\n" + strings.Repeat("- evidence line\n", 80)
+	m, _, _ := documentApprovalModel(t, writeDocument(t, "Ship the approve key.\n"), body)
+
+	m = pressKey(m, runeKey('p'))
+
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "Ship the approve key.") {
+		t.Fatalf("p should scroll to the preview, not to form text that reads like its label:\n%s", view)
+	}
+}
+
+func TestReadDocumentPreviewKeepsLargeDocumentsOutOfMemory(t *testing.T) {
+	doc := filepath.Join(t.TempDir(), "large.md")
+	content := []byte(strings.Repeat("0123456789abcde\n", 1<<20)) // 16 MiB
+	if err := os.WriteFile(doc, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256(content)
+
+	// Not parallel: other tests must not allocate while this one measures.
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	preview, err := readDocumentPreview(doc)
+	runtime.ReadMemStats(&after)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.sha256 != hex.EncodeToString(want[:]) || !strings.HasSuffix(preview.text, "press o to open the whole document") {
+		t.Fatalf("preview = %d bytes ending %q with hash %s; want a truncated preview of a file hashing to %x",
+			len(preview.text), preview.text[max(0, len(preview.text)-60):], preview.sha256, want)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 4<<20 {
+		t.Fatalf("previewing a 16 MiB document allocated %d bytes; want the read capped", allocated)
 	}
 }

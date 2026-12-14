@@ -89,7 +89,7 @@ func (m *Model) View() string {
 	if m.notice != "" {
 		b.WriteString("\n")
 		b.WriteString(tuistyle.ScreenMargin)
-		b.WriteString(tuistyle.DimStyle.Render(m.notice))
+		b.WriteString(tuistyle.DimStyle.Render(tuistyle.Sanitize(m.notice)))
 	}
 
 	b.WriteString("\n")
@@ -119,7 +119,7 @@ func (m *Model) renderFailureReason() string {
 	if reason == "" {
 		reason = "workflow failed"
 	}
-	return tuistyle.ScreenMargin + tuistyle.StatusFailed.Render("reason: "+reason)
+	return tuistyle.ScreenMargin + tuistyle.StatusFailed.Render("reason: "+tuistyle.Sanitize(reason))
 }
 
 func (m *Model) renderFailedRunDebugHint() string {
@@ -536,7 +536,9 @@ func (m *Model) renderHelpBarWithCwd() string {
 
 func (m *Model) helpBarParts() []string {
 	if m.liveUIVisible() {
-		parts := []string{"↑↓ step", "j/k scroll", "s summary"}
+		parts := []string{"↑↓ step", "j/k scroll"}
+		parts = append(parts, m.documentApprovalHelpParts()...)
+		parts = append(parts, "s summary")
 		for _, part := range m.liveUI.HelpParts() {
 			if part == "↑↓ option" {
 				part = "←→ option"
@@ -568,6 +570,7 @@ func (m *Model) helpBarParts() []string {
 		parts = append(parts, "↑↓ step")
 	}
 	parts = append(parts, "j/k scroll")
+	parts = append(parts, m.documentApprovalHelpParts()...)
 	parts = append(parts, m.selectedNodeHelpParts(sel)...)
 
 	if !m.running {
