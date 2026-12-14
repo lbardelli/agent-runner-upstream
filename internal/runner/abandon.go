@@ -114,53 +114,80 @@ func (h *RunHandle) AbandonErr() error {
 
 // recordAbandoned closes the run, marks its state abandoned and finalizes it
 // with the abandoned outcome. When the run cannot be closed, or its state
-// cannot be marked abandoned, the close is undone, nothing else is written and
-// the run lock stays held until the process exits, so the run can still be
-// resumed.
+// cannot be marked abandoned, a close this call made is undone, nothing else
+// is written and the run lock stays held until the process exits, so the run
+// can still be resumed.
 func recordAbandoned(rs *runState) error {
-	if err := runlock.CloseHeld(rs.sessionDir); err != nil {
+	created, err := runlock.CloseHeld(rs.sessionDir)
+	if err != nil {
 		return fmt.Errorf("close run: %w", err)
 	}
+	sessionID := rs.ctx.ExecutionSessionID
 	if err := updateState(rs.sessionDir, func(state *model.RunState) {
 		state.Abandoned = true
+		state.AbandonedExecutionSessionID = sessionID
 	}); err != nil {
 		err = fmt.Errorf("mark state abandoned: %w", err)
+		if !created {
+			return err
+		}
 		if reopenErr := os.Remove(filepath.Join(rs.sessionDir, runlock.ClosedMarkerName)); reopenErr != nil {
 			return errors.Join(err, fmt.Errorf("undo close: %w", reopenErr))
 		}
 		return err
 	}
 	finalizeRun(rs, ResultAbandoned)
-	return runEndRecorded(rs.sessionDir)
-}
-
-// ErrRunEndNotRecorded reports an abandoned run whose top-level run_end is
-// missing from audit.log. The run is otherwise abandoned; RepairAbandonedRunEnd,
-// which `agent-runner close` runs, adds the missing event.
-var ErrRunEndNotRecorded = errors.New("run_end is missing from audit.log")
-
-// runEndRecorded reads audit.log back and reports ErrRunEndNotRecorded unless
-// its latest top-level lifecycle has a run_end.
-func runEndRecorded(sessionDir string) error {
-	f, err := os.Open(filepath.Join(sessionDir, "audit.log")) // #nosec G304 -- path is the run's own audit log
+	recorded, _, _, err := abandonedRunEndRecorded(rs.sessionDir, sessionID)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrRunEndNotRecorded, err)
 	}
-	defer func() { _ = f.Close() }()
-	ended, err := audit.LatestRunEnded(f)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrRunEndNotRecorded, err)
-	}
-	if !ended {
+	if !recorded {
 		return ErrRunEndNotRecorded
 	}
 	return nil
 }
 
+// ErrRunEndNotRecorded reports an abandoned run whose top-level run_end is
+// missing from audit.log. The run is otherwise abandoned; RepairAbandonedRunEnd,
+// which `agent-runner close` runs, adds the missing event.
+var ErrRunEndNotRecorded = errors.New("abandoned run_end is missing from audit.log")
+
+// abandonedRunEndRecorded reads audit.log and reports whether it records the
+// top-level abandoned run_end of execution session sessionID. A state written
+// before the session was recorded has an empty sessionID, which any abandoned
+// run_end matches. It also returns the log and the length of its torn final
+// record (see audit.TopLevelRunEnds). A missing log records nothing.
+func abandonedRunEndRecorded(sessionDir, sessionID string) (recorded bool, log []byte, torn int, err error) {
+	log, err = os.ReadFile(filepath.Join(sessionDir, "audit.log")) // #nosec G304 -- path is the run's own audit log
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil, 0, nil
+	}
+	if err != nil {
+		return false, nil, 0, err
+	}
+	ends, torn, err := audit.TopLevelRunEnds(log)
+	if err != nil {
+		return false, nil, 0, err
+	}
+	for _, end := range ends {
+		if end["outcome"] == string(ResultAbandoned) && (sessionID == "" || end["execution_session_id"] == sessionID) {
+			return true, log, torn, nil
+		}
+	}
+	return false, log, torn, nil
+}
+
 // RepairAbandonedRunEnd appends the abandoned run_end that an abandoned run's
-// audit.log is missing. It reports whether it added one: a run that was not
-// abandoned, or whose run_end is recorded, is left alone.
+// audit.log is missing, for the execution session that abandoned it. It
+// reports whether it added one: a run that was not abandoned, or whose
+// abandoned run_end is recorded, is left alone. A torn final record, the
+// remains of a partial write, is dropped first. When the log cannot be read
+// or another line does not parse, the log is left unchanged. The caller must
+// hold the run lock, as runlock.Close's whileHeld does.
 func RepairAbandonedRunEnd(sessionDir string) (bool, error) {
+	if _, err := runlock.ProveHeld(sessionDir); err != nil {
+		return false, err
+	}
 	state, err := stateio.ReadState(filepath.Join(sessionDir, "state.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -168,18 +195,35 @@ func RepairAbandonedRunEnd(sessionDir string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !state.Abandoned || runEndRecorded(sessionDir) == nil {
+	if !state.Abandoned {
 		return false, nil
 	}
-	logger, err := audit.NewLogger(filepath.Join(sessionDir, "audit.log"))
+	sessionID := state.AbandonedExecutionSessionID
+	recorded, log, torn, err := abandonedRunEndRecorded(sessionDir, sessionID)
+	if err != nil {
+		return false, fmt.Errorf("read audit.log: %w", err)
+	}
+	if recorded {
+		return false, nil
+	}
+	auditPath := filepath.Join(sessionDir, "audit.log")
+	if torn > 0 {
+		if err := os.Truncate(auditPath, int64(len(log)-torn)); err != nil {
+			return false, fmt.Errorf("drop torn audit record: %w", err)
+		}
+	}
+	data := map[string]any{"outcome": string(ResultAbandoned), "completed": false, "repaired": true}
+	if sessionID != "" {
+		data["execution_session_id"] = sessionID
+	}
+	logger, err := audit.NewLogger(auditPath)
 	if err != nil {
 		return false, err
 	}
-	data := map[string]any{"outcome": string(ResultAbandoned), "completed": false, "repaired": true}
 	logger.Emit(audit.Event{Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Type: audit.EventRunEnd, Data: data})
 	logger.Close()
-	if err := runEndRecorded(sessionDir); err != nil {
-		return false, err
+	if recorded, _, _, err := abandonedRunEndRecorded(sessionDir, sessionID); err != nil || !recorded {
+		return false, errors.Join(ErrRunEndNotRecorded, err)
 	}
 	return true, nil
 }

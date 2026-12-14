@@ -62,7 +62,7 @@ func TestCloseCommand(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "audit.log"), []byte(auditLog), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := runlock.Close(dir); err != nil {
+		if err := runlock.Close(dir, nil); err != nil {
 			t.Fatal(err)
 		}
 		origStderr := os.Stderr
@@ -79,31 +79,41 @@ func TestCloseCommand(t *testing.T) {
 			t.Fatalf("completed closed run was refused instead of opening for inspection: %q", out)
 		}
 	})
-	t.Run("adds the missing run_end of an abandoned run", func(t *testing.T) {
-		dir := newRun("close-abandoned")
+	newAbandonedRun := func(id string) string {
+		dir := newRun(id)
 		state, err := stateio.ReadState(filepath.Join(dir, "state.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		state.Abandoned = true
+		state.AbandonedExecutionSessionID = "abandoning-session"
 		if err := stateio.WriteState(&state, dir); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "audit.log"), []byte("2026-07-25T00:00:00Z run_start {}\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "audit.log"), []byte("2026-07-25T00:00:00Z run_start {\"execution_session_id\":\"abandoning-session\"}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		return dir
+	}
+	assertOneAbandonedRunEnd := func(t *testing.T, dir string) {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, "audit.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ends, torn, err := audit.TopLevelRunEnds(data)
+		if err != nil || torn != 0 || len(ends) != 1 || ends[0]["outcome"] != "abandoned" || ends[0]["execution_session_id"] != "abandoning-session" {
+			t.Fatalf("audit.log = %q, want one abandoned run_end for the abandoning session", data)
+		}
+	}
+	t.Run("adds the missing run_end of an abandoned run", func(t *testing.T) {
+		dir := newAbandonedRun("close-abandoned")
 		for range 2 {
 			if code := dispatchRunCommand([]string{"close", "close-abandoned"}, &commandFlags{}); code != 0 {
 				t.Fatalf("close exit = %d", code)
 			}
 		}
-		data, err := os.ReadFile(filepath.Join(dir, "audit.log"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n := strings.Count(string(data), " run_end "); n != 1 || !strings.Contains(string(data), `"outcome":"abandoned"`) {
-			t.Fatalf("audit.log = %q, want one abandoned run_end", data)
-		}
+		assertOneAbandonedRunEnd(t, dir)
 	})
 	t.Run("refuses an active run", func(t *testing.T) {
 		dir := newRun("close-active")

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/codagent/agent-runner/internal/audit"
 	"github.com/codagent/agent-runner/internal/exec"
 	"github.com/codagent/agent-runner/internal/metrics"
 	"github.com/codagent/agent-runner/internal/model"
@@ -282,42 +283,171 @@ func TestAbandonUndoesCloseWhenStateCannotBeMarked(t *testing.T) {
 	}
 }
 
-// When the abandoned run_end cannot be written to audit.log, the cancel
-// reports it instead of succeeding, and the repair that close performs adds the
-// missing event once.
-func TestAbandonReportsUnwrittenRunEndAndRepairAddsIt(t *testing.T) {
-	var handle *RunHandle
+// repairUnderClose runs RepairAbandonedRunEnd under the run lock, as
+// `agent-runner close` does.
+func repairUnderClose(t *testing.T, sessionDir string) (repaired bool, err error) {
+	t.Helper()
+	if closeErr := runlock.Close(sessionDir, func() error {
+		repaired, err = RepairAbandonedRunEnd(sessionDir)
+		return nil
+	}); closeErr != nil {
+		t.Fatalf("runlock.Close: %v", closeErr)
+	}
+	return repaired, err
+}
+
+// abandonWithLostAudit cancels a one-step run whose audit.log is moved away
+// mid-run, so nothing the runner writes from then on reaches audit.log.
+// Before the abandoned outcome is recorded, replace (when not nil) writes a
+// new audit.log in its place. It returns the handle and the abandoning
+// execution session.
+func abandonWithLostAudit(t *testing.T, replace []byte) (handle *RunHandle, sessionID string) {
+	t.Helper()
 	runner := &hookRunner{onShell: func(string) {
 		handle.RequestAbandon()
-		// The run's audit log is no longer at its path: what the runner
-		// writes from here on never reaches audit.log.
 		auditPath := filepath.Join(handle.SessionDir, "audit.log")
 		if err := os.Rename(auditPath, auditPath+".moved"); err != nil {
 			t.Fatal(err)
+		}
+		if replace != nil {
+			if err := os.WriteFile(auditPath, replace, 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}}
 	handle = prepareAbandonRun(t, runner, nil, "only")
 	if result := ExecuteFromHandle(handle, nil); result != ResultAbandoned {
 		t.Fatalf("ExecuteFromHandle() = %q, want abandoned", result)
 	}
-
 	if err := handle.AbandonErr(); !errors.Is(err, ErrRunEndNotRecorded) {
 		t.Fatalf("AbandonErr() = %v, want ErrRunEndNotRecorded", err)
 	}
-	if state := readRunState(t, handle.SessionDir); !state.Abandoned {
-		t.Fatal("state not marked abandoned")
+	state := readRunState(t, handle.SessionDir)
+	if !state.Abandoned || state.AbandonedExecutionSessionID == "" {
+		t.Fatalf("state abandoned=%v session=%q, want abandoned with its execution session", state.Abandoned, state.AbandonedExecutionSessionID)
 	}
+	sessionID = state.AbandonedExecutionSessionID
+	return handle, sessionID
+}
 
-	repaired, err := RepairAbandonedRunEnd(handle.SessionDir)
-	if err != nil || !repaired {
-		t.Fatalf("RepairAbandonedRunEnd() = %v, %v, want the run_end added", repaired, err)
+// assertRepairedOnce checks that audit.log ends with exactly one abandoned
+// run_end, for sessionID, and that a second repair changes nothing.
+func assertRepairedOnce(t *testing.T, sessionDir, sessionID string) {
+	t.Helper()
+	var abandoned []map[string]any
+	for _, end := range topLevelRunEnds(t, sessionDir) {
+		if end["outcome"] == "abandoned" {
+			abandoned = append(abandoned, end)
+		}
 	}
-	ends := topLevelRunEnds(t, handle.SessionDir)
-	if len(ends) != 1 || ends[0]["outcome"] != "abandoned" || ends[0]["completed"] != false {
-		t.Fatalf("top-level run_end events = %v, want one abandoned", ends)
+	if len(abandoned) != 1 || abandoned[0]["completed"] != false || abandoned[0]["execution_session_id"] != sessionID {
+		t.Fatalf("abandoned run_end events = %v, want one for execution session %s", abandoned, sessionID)
 	}
-	if repaired, err := RepairAbandonedRunEnd(handle.SessionDir); err != nil || repaired {
-		t.Fatalf("second RepairAbandonedRunEnd() = %v, %v, want nothing to repair", repaired, err)
+	before, err := os.ReadFile(filepath.Join(sessionDir, "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repaired, err := repairUnderClose(t, sessionDir); err != nil || repaired {
+		t.Fatalf("second repair = %v, %v, want nothing to repair", repaired, err)
+	}
+	after, _ := os.ReadFile(filepath.Join(sessionDir, "audit.log"))
+	if !bytes.Equal(before, after) {
+		t.Fatalf("second repair changed audit.log:\n%s\nwant:\n%s", after, before)
+	}
+}
+
+// A run that was already closed stays closed when its state cannot be marked
+// abandoned: only a close the cancel made itself is undone.
+func TestAbandonKeepsAnEarlierCloseWhenStateCannotBeMarked(t *testing.T) {
+	var handle *RunHandle
+	runner := &hookRunner{onShell: func(string) {
+		handle.RequestAbandon()
+		if err := os.WriteFile(filepath.Join(handle.SessionDir, runlock.ClosedMarkerName), []byte("closed by hand\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(handle.SessionDir, "state.json"), []byte("not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		handle.RecordAbandoned()
+	}}
+	handle = prepareAbandonRun(t, runner, nil, "only")
+	ExecuteFromHandle(handle, nil)
+
+	if err := handle.AbandonErr(); err == nil {
+		t.Fatal("AbandonErr() = nil, want the failed state update reported")
+	}
+	if closed, err := runlock.IsClosed(handle.SessionDir); err != nil || !closed {
+		t.Fatalf("closed=%v err=%v, want the earlier close kept", closed, err)
+	}
+}
+
+// When the abandoned run_end cannot be written to audit.log, the cancel
+// reports it instead of succeeding, and the repair that close performs adds the
+// missing event once, for the execution session that abandoned the run.
+func TestAbandonReportsUnwrittenRunEndAndRepairAddsIt(t *testing.T) {
+	handle, sessionID := abandonWithLostAudit(t, nil)
+	if repaired, err := repairUnderClose(t, handle.SessionDir); err != nil || !repaired {
+		t.Fatalf("repair = %v, %v, want the run_end added", repaired, err)
+	}
+	assertRepairedOnce(t, handle.SessionDir, sessionID)
+}
+
+// A run_end of an earlier execution does not stand for the abandoned one,
+// even when the abandoning execution's run_start never reached audit.log.
+func TestAbandonIgnoresAnEarlierExecutionsRunEnd(t *testing.T) {
+	earlier := []byte("2026-07-25T00:00:00Z run_start {\"execution_session_id\":\"earlier\"}\n" +
+		"2026-07-25T00:00:01Z run_end {\"outcome\":\"failed\",\"execution_session_id\":\"earlier\"}\n")
+	handle, sessionID := abandonWithLostAudit(t, earlier)
+	if repaired, err := repairUnderClose(t, handle.SessionDir); err != nil || !repaired {
+		t.Fatalf("repair = %v, %v, want the run_end added", repaired, err)
+	}
+	assertRepairedOnce(t, handle.SessionDir, sessionID)
+}
+
+// A torn final record, left by a partial write, is dropped before the
+// repaired run_end is appended, so the log parses and a retry adds nothing.
+func TestRepairDropsATornFinalRecord(t *testing.T) {
+	complete := "2026-07-25T00:00:00Z run_start {}\n"
+	handle, sessionID := abandonWithLostAudit(t, []byte(complete+"2026-07-25T00:00:01Z run_end {\"outc"))
+	if repaired, err := repairUnderClose(t, handle.SessionDir); err != nil || !repaired {
+		t.Fatalf("repair = %v, %v, want the run_end added", repaired, err)
+	}
+	data, err := os.ReadFile(filepath.Join(handle.SessionDir, "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, torn, err := audit.TopLevelRunEnds(data); err != nil || torn != 0 || !strings.HasPrefix(string(data), complete) || strings.Contains(string(data), `{"outc`+"\n") {
+		t.Fatalf("audit.log = %q (torn=%d err=%v), want the torn record replaced by the repaired run_end", data, torn, err)
+	}
+	assertRepairedOnce(t, handle.SessionDir, sessionID)
+}
+
+// When a line before the end of audit.log does not parse, the repair cannot
+// tell what the log records: it reports that and leaves the log unchanged,
+// however often it is retried.
+func TestRepairLeavesACorruptLogUnchanged(t *testing.T) {
+	corrupt := []byte("2026-07-25T00:00:00Z run_start {\n2026-07-25T00:00:01Z step_start {}\n")
+	handle, _ := abandonWithLostAudit(t, corrupt)
+	for range 2 {
+		if repaired, err := repairUnderClose(t, handle.SessionDir); err == nil || repaired {
+			t.Fatalf("repair = %v, %v, want an error for the corrupt log", repaired, err)
+		}
+		data, _ := os.ReadFile(filepath.Join(handle.SessionDir, "audit.log"))
+		if !bytes.Equal(data, corrupt) {
+			t.Fatalf("audit.log = %q, want it unchanged", data)
+		}
+	}
+}
+
+// The repair checks and appends only under the run lock, so it cannot race
+// another repair into a second run_end.
+func TestRepairRefusesWithoutTheRunLock(t *testing.T) {
+	handle, _ := abandonWithLostAudit(t, nil)
+	if repaired, err := RepairAbandonedRunEnd(handle.SessionDir); err == nil || repaired {
+		t.Fatalf("RepairAbandonedRunEnd() = %v, %v, want a refusal without the run lock", repaired, err)
+	}
+	if _, err := os.Stat(filepath.Join(handle.SessionDir, "audit.log")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("audit.log stat = %v, want no audit.log written", err)
 	}
 }
 
@@ -332,8 +462,8 @@ func TestRepairAbandonedRunEndLeavesOtherRunsAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if repaired, err := RepairAbandonedRunEnd(handle.SessionDir); err != nil || repaired {
-		t.Fatalf("RepairAbandonedRunEnd() = %v, %v, want nothing to repair", repaired, err)
+	if repaired, err := repairUnderClose(t, handle.SessionDir); err != nil || repaired {
+		t.Fatalf("repair = %v, %v, want nothing to repair", repaired, err)
 	}
 	after, _ := os.ReadFile(filepath.Join(handle.SessionDir, "audit.log"))
 	if !bytes.Equal(before, after) {

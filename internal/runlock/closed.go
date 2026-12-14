@@ -35,10 +35,11 @@ func IsClosed(sessionDir string) (bool, error) {
 	}
 }
 
-// Close takes the run lock and writes the closed marker into sessionDir. It
-// refuses with ErrRunActive when a live runner holds the lock, leaving the
-// run unchanged. Closing an already closed run succeeds.
-func Close(sessionDir string) error {
+// Close takes the run lock, writes the closed marker into sessionDir and,
+// when whileHeld is not nil, runs it before releasing the lock, returning its
+// error. It refuses with ErrRunActive when a live runner holds the lock,
+// leaving the run unchanged. Closing an already closed run succeeds.
+func Close(sessionDir string, whileHeld func() error) error {
 	activePID, err := Acquire(sessionDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		if _, statErr := os.Stat(sessionDir); statErr == nil {
@@ -53,24 +54,62 @@ func Close(sessionDir string) error {
 		return fmt.Errorf("%w (PID %d)", ErrRunActive, activePID)
 	}
 	defer Delete(sessionDir)
-	return writeClosedMarker(sessionDir)
+	if _, err := writeClosedMarker(sessionDir); err != nil {
+		return err
+	}
+	if whileHeld == nil {
+		return nil
+	}
+	return whileHeld()
 }
 
 // CloseHeld writes the closed marker into sessionDir while this process
 // holds its run lock, as a live runner abandoning its own run does. It
-// refuses, leaving the run unchanged, when this process does not hold the
-// lock. The lock stays held: releasing it is the caller's job.
-func CloseHeld(sessionDir string) error {
+// reports whether this call created the marker: false when the run was
+// already closed. It refuses, leaving the run unchanged, when this process
+// does not hold the lock. The lock stays held: releasing it is the caller's
+// job.
+func CloseHeld(sessionDir string) (created bool, err error) {
 	if _, err := ProveHeld(sessionDir); err != nil {
-		return err
+		return false, err
 	}
 	return writeClosedMarker(sessionDir)
 }
 
-// writeClosedMarker atomically publishes the closed marker in sessionDir and
-// syncs the directory. On any error the marker is left unpublished. The
-// caller must hold the run lock.
-func writeClosedMarker(sessionDir string) error {
+// writeClosedMarker makes sure the closed marker is published in sessionDir
+// and synced, and reports whether this call created it. A marker that already
+// exists is kept as is. On any error, a marker this call created is left
+// unpublished and an existing one stays. The caller must hold the run lock.
+func writeClosedMarker(sessionDir string) (created bool, err error) {
+	markerPath := filepath.Join(sessionDir, ClosedMarkerName)
+	existed, err := IsClosed(sessionDir)
+	if err != nil {
+		return false, fmt.Errorf("write closed marker: %w", err)
+	}
+	if !existed {
+		if err := publishClosedMarker(sessionDir, markerPath); err != nil {
+			return false, err
+		}
+	}
+	// Without this, a crash can lose the renamed marker after Close reported
+	// success, and a later resume would execute the run. A failed sync
+	// withdraws a marker this call created: a close that reports failure
+	// must leave the run as it found it.
+	if err := syncRunDirectory(sessionDir); err != nil {
+		err = fmt.Errorf("sync closed marker: %w", err)
+		if existed {
+			return false, err
+		}
+		if removeErr := os.Remove(markerPath); removeErr != nil {
+			return false, errors.Join(err, fmt.Errorf("withdraw closed marker: %w", removeErr))
+		}
+		return false, err
+	}
+	return !existed, nil
+}
+
+// publishClosedMarker atomically renames a fully written marker into place.
+func publishClosedMarker(sessionDir, markerPath string) error {
 	tmp, err := os.CreateTemp(sessionDir, ClosedMarkerName+"-*.tmp")
 	if err != nil {
 		return fmt.Errorf("write closed marker: %w", err)
@@ -83,20 +122,9 @@ func writeClosedMarker(sessionDir string) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("write closed marker: %w", err)
 	}
-	if err := os.Rename(tmpPath, filepath.Join(sessionDir, ClosedMarkerName)); err != nil {
+	if err := os.Rename(tmpPath, markerPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("write closed marker: %w", err)
-	}
-	// Without this, a crash can lose the renamed marker after Close reported
-	// success, and a later resume would execute the run. A failed sync
-	// withdraws the marker: a close that reports failure must leave the run
-	// resumable.
-	if err := syncRunDirectory(sessionDir); err != nil {
-		err = fmt.Errorf("sync closed marker: %w", err)
-		if removeErr := os.Remove(filepath.Join(sessionDir, ClosedMarkerName)); removeErr != nil {
-			return errors.Join(err, fmt.Errorf("withdraw closed marker: %w", removeErr))
-		}
-		return err
 	}
 	return nil
 }

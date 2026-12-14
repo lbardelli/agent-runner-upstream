@@ -43,12 +43,14 @@ Pressing `x` in the live run view, and confirming, cancels the run you are
 watching. Agent Runner stops the active step, including any running agent,
 shell command or script and their child processes (SIGTERM, then SIGKILL after
 the termination grace), and starts no later step. It then closes the run under
-its own lock, sets `abandoned: true` in `state.json`, appends a top-level
+its own lock, sets `abandoned: true` and `abandonedExecutionSessionId` (the
+execution that canceled it) in `state.json`, appends a top-level
 `run_end` with `outcome: "abandoned"` to `audit.log`, and returns to the run
 list, where the run is shown as abandoned. A run that had already begun
 recording its own outcome when you confirmed keeps that outcome. If the run
 cannot be closed or marked abandoned, nothing is recorded and the run stays
-resumable. If the `run_end` cannot be written to `audit.log`, the run is still
+resumable, unless it was already closed. If that execution's abandoned
+`run_end` cannot be written to `audit.log`, the run is still
 abandoned, Agent Runner exits with an error instead of returning to the list,
 and `agent-runner close <run-id>` adds the missing `run_end`.
 

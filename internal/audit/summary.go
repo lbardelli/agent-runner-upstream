@@ -2,6 +2,7 @@ package audit
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -158,11 +159,13 @@ func LatestRunCompleted(r io.Reader) (bool, error) {
 	return completed, nil
 }
 
-// LatestRunEnded reports whether the latest top-level run lifecycle in r has
-// a top-level run_end, whatever its outcome. A later run_start resets it.
-func LatestRunEnded(r io.Reader) (bool, error) {
-	ended := false
-	err := visitAuditLines(r, func(lineNo int, line string) error {
+// TopLevelRunEnds returns the data of every top-level run_end recorded in
+// log, in order. The audit logger ends every record with a newline, so bytes
+// after the last newline are a partial write: they are not read, and torn
+// reports how many there are. Any other line that does not parse is an error.
+func TopLevelRunEnds(log []byte) (ends []map[string]any, torn int, err error) {
+	complete := log[:bytes.LastIndexByte(log, '\n')+1]
+	err = visitAuditLines(bytes.NewReader(complete), func(lineNo int, line string) error {
 		if strings.TrimSpace(line) == "" {
 			return nil
 		}
@@ -170,21 +173,15 @@ func LatestRunEnded(r io.Reader) (bool, error) {
 		if err != nil {
 			return fmt.Errorf("parse audit line %d: %w", lineNo, err)
 		}
-		if event.Prefix != "" {
-			return nil
-		}
-		switch event.Type {
-		case EventRunStart:
-			ended = false
-		case EventRunEnd:
-			ended = true
+		if event.Prefix == "" && event.Type == EventRunEnd {
+			ends = append(ends, event.Data)
 		}
 		return nil
 	})
 	if err != nil {
-		return false, err
+		return nil, 0, err
 	}
-	return ended, nil
+	return ends, len(log) - len(complete), nil
 }
 
 func visitAuditLines(r io.Reader, visit func(lineNo int, line string) error) error {

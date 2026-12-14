@@ -21,14 +21,19 @@ func handleCloseCommand(args []string) int {
 		return 1
 	}
 	sessionDir := filepath.Dir(path)
-	if err := runlock.Close(sessionDir); err != nil {
+	// An abandoned run whose run_end could not be written gets it here, under
+	// the same run lock, so concurrent closes add it at most once.
+	var repaired bool
+	var repairErr error
+	if err := runlock.Close(sessionDir, func() error {
+		repaired, repairErr = runner.RepairAbandonedRunEnd(sessionDir)
+		return nil
+	}); err != nil {
 		fmt.Fprintf(os.Stderr, "agent-runner: cannot close run %s: %v\n", args[0], err)
 		return 1
 	}
-	// An abandoned run whose run_end could not be written gets it here.
-	repaired, err := runner.RepairAbandonedRunEnd(sessionDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "agent-runner: run %s closed, but its missing run_end could not be added: %v\n", args[0], err)
+	if repairErr != nil {
+		fmt.Fprintf(os.Stderr, "agent-runner: run %s closed, but its missing run_end could not be added: %v\n", args[0], repairErr)
 		return 1
 	}
 	message := "run %s closed\n"

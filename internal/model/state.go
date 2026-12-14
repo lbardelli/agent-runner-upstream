@@ -147,6 +147,9 @@ type RunState struct {
 	// run view. An abandoned run is also closed (see runlock.ClosedMarkerName)
 	// and never resumes.
 	Abandoned bool `json:"abandoned,omitempty"`
+	// AbandonedExecutionSessionID is the Agent Runner execution that
+	// abandoned the run: its top-level run_end records the abandoned outcome.
+	AbandonedExecutionSessionID string `json:"abandonedExecutionSessionId,omitempty"`
 	// WarningCount is the number of explicit terminal warning origins recorded
 	// by a successfully completed workflow.
 	WarningCount int `json:"warningCount,omitempty"`

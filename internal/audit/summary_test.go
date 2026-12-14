@@ -395,25 +395,38 @@ func TestSummaryAgentCallOptionalEvidence(t *testing.T) {
 	}
 }
 
-func TestLatestRunEndedUsesLatestTopLevelLifecycle(t *testing.T) {
+func TestTopLevelRunEnds(t *testing.T) {
 	cases := map[string]struct {
-		log  string
-		want bool
+		log      string
+		outcomes []string
+		torn     int
+		wantErr  bool
 	}{
-		"ended":                 {"t run_start {}\nt run_end {\"outcome\":\"abandoned\"}\n", true},
-		"no run_end":            {"t run_start {}\nt step_start {}\n", false},
-		"restarted after end":   {"t run_start {}\nt run_end {}\nt run_start {}\n", false},
-		"only a nested run_end": {"t run_start {}\nt [sub] run_end {}\n", false},
-		"empty":                 {"", false},
+		"ended":                 {log: "t run_start {}\nt run_end {\"outcome\":\"abandoned\"}\n", outcomes: []string{"abandoned"}},
+		"every lifecycle":       {log: "t run_end {\"outcome\":\"failed\"}\nt run_start {}\nt run_end {\"outcome\":\"abandoned\"}\n", outcomes: []string{"failed", "abandoned"}},
+		"no run_end":            {log: "t run_start {}\nt step_start {}\n"},
+		"only a nested run_end": {log: "t run_start {}\nt [sub] run_end {}\n"},
+		"empty":                 {log: ""},
+		"torn final record":     {log: "t run_start {}\nt run_end {\"outc", torn: len("t run_end {\"outc")},
+		"unterminated record":   {log: "t run_start {}\nt run_end {\"outcome\":\"abandoned\"}", torn: len("t run_end {\"outcome\":\"abandoned\"}")},
+		"corrupt earlier line":  {log: "t run_start {\nt run_end {}\n", wantErr: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			ended, err := LatestRunEnded(strings.NewReader(tc.log))
-			if err != nil {
-				t.Fatalf("LatestRunEnded() error = %v", err)
+			ends, torn, err := TopLevelRunEnds([]byte(tc.log))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("TopLevelRunEnds() error = %v, want error %v", err, tc.wantErr)
 			}
-			if ended != tc.want {
-				t.Fatalf("LatestRunEnded() = %v, want %v", ended, tc.want)
+			var outcomes []string
+			for _, end := range ends {
+				outcome, _ := end["outcome"].(string)
+				outcomes = append(outcomes, outcome)
+			}
+			if diff := cmp.Diff(tc.outcomes, outcomes); diff != "" {
+				t.Fatalf("run_end outcomes (-want +got):\n%s", diff)
+			}
+			if torn != tc.torn {
+				t.Fatalf("torn = %d, want %d", torn, tc.torn)
 			}
 		})
 	}
