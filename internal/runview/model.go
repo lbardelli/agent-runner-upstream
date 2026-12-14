@@ -151,6 +151,9 @@ type Model struct {
 
 	liveUI       *uistep.Model
 	liveUIStepID string
+	// liveUIPrefix is the pending form step's audit prefix, used to find
+	// its node when the audit trail does not show it in progress.
+	liveUIPrefix string
 	liveUIReply  chan<- model.UIStepResult
 }
 
@@ -705,6 +708,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *Model) handleUIRequestMsg(msg *liverun.UIRequestMsg) (tea.Model, tea.Cmd) {
 	m.liveUI = uistep.NewModel(&msg.Request)
 	m.liveUIStepID = msg.Request.StepID
+	m.liveUIPrefix = msg.Request.StepPrefix
 	m.liveUIReply = msg.Reply
 	m.refreshData()
 	if m.followActive {
@@ -818,6 +822,7 @@ func (m *Model) handleLiveUIKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		reply := m.liveUIReply
 		m.liveUI = nil
 		m.liveUIStepID = ""
+		m.liveUIPrefix = ""
 		m.liveUIReply = nil
 		if reply != nil {
 			reply <- result
@@ -870,8 +875,8 @@ func (m *Model) liveUINode() *StepNode {
 	if active := findDeepestInProgressUI(m.tree.Root, m.liveUIStepID); active != nil {
 		return active
 	}
-	// Step-state notifications also arrive when the audit trail is unavailable.
-	if active := m.tree.FindByPrefix(m.activeStepPrefix); active != nil && active.Type == NodeUI && active.ID == m.liveUIStepID {
+	// Without the audit trail, the request's own prefix locates the step.
+	if active := m.tree.FindByPrefix(m.liveUIPrefix); active != nil && active.Type == NodeUI && active.ID == m.liveUIStepID {
 		return active
 	}
 	return nil
@@ -1580,8 +1585,7 @@ func (m *Model) liveUIDetail(width int) (lines []string, layout uistep.Layout, s
 	}
 	// The rail consumes three columns, so give the embedded form only the
 	// remaining selected-detail width before the document wraps it.
-	bodyWidth := max(1, width-3)
-	m.liveUI.SetWidth(bodyWidth)
+	m.liveUI.SetWidth(max(1, width-3))
 	view, layout := m.liveUI.Render()
 	doc := m.selectedDetailDocument(width)
 	for i := range doc.sections {
@@ -1600,15 +1604,17 @@ func (m *Model) liveUIDetail(width int) (lines []string, layout uistep.Layout, s
 		return lines, layout, span
 	}
 	// Map a form line to screen lines: every form line above it may wrap
-	// to several screen lines in the pane.
+	// to several screen lines in the pane. The document wraps at its own
+	// width, which has a minimum, so the mapping wraps at that width too.
+	wrapWidth := doc.width - 3
 	span = func(formLine int) (int, int) {
 		formLines := strings.Split(view, "\n")
 		formLine = min(max(formLine, 0), len(formLines)-1)
 		start := formLabelLine + 1
 		for _, line := range formLines[:formLine] {
-			start += len(wrappedStyledLines(line, bodyWidth))
+			start += len(wrappedStyledLines(line, wrapWidth))
 		}
-		return start, start + len(wrappedStyledLines(formLines[formLine], bodyWidth)) - 1
+		return start, start + len(wrappedStyledLines(formLines[formLine], wrapWidth)) - 1
 	}
 	return lines, layout, span
 }

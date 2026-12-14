@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -308,13 +309,15 @@ func TestLiveUIRequestWithoutAuditCanOnlySubmitOnItsStep(t *testing.T) {
 	m.running = true
 	m.setSelected(other)
 
-	m.Update(liverun.StepStateMsg{ActiveStepPrefix: "confirm"})
+	// Production sends no step-state message for a UI step, so the request
+	// alone must locate the form's step.
 	reply := make(chan model.UIStepResult, 1)
 	m.Update(&liverun.UIRequestMsg{
 		Request: model.UIStepRequest{
-			StepID:  pick.ID,
-			Title:   "Confirm",
-			Actions: []model.UIAction{{Label: "Continue", Outcome: "continue"}},
+			StepID:     pick.ID,
+			StepPrefix: "[confirm]",
+			Title:      "Confirm",
+			Actions:    []model.UIAction{{Label: "Continue", Outcome: "continue"}},
 		},
 		Reply: reply,
 	})
@@ -760,6 +763,44 @@ func TestLiveUIRequestKeepsHighlightOnHyphenatedLabelInNarrowPane(t *testing.T) 
 	}
 }
 
+// The screen lines that scrolling and the Enter check use for a form line
+// must be the lines that actually show it, including in panes narrower than
+// the detail document's minimum width.
+func TestLiveUIDetailMapsFormLinesToRenderedLines(t *testing.T) {
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "CLI",
+			Options: []string{"claude", "codex"},
+		}},
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Stop", Outcome: "stop"},
+		},
+	})
+	noSpace := strings.NewReplacer(" ", "")
+	for _, paneWidth := range []int{8, 23} {
+		lines, _, span := m.liveUIDetail(paneWidth)
+		if span == nil {
+			t.Fatalf("pane %d: form is not rendered", paneWidth)
+		}
+		form, _ := m.liveUI.Render()
+		for i, formLine := range strings.Split(form, "\n") {
+			start, end := span(i)
+			var shown strings.Builder
+			for _, line := range lines[start : end+1] {
+				shown.WriteString(strings.TrimPrefix(tuistyle.Sanitize(line), "▎ "))
+			}
+			if got, want := noSpace.Replace(shown.String()), noSpace.Replace(tuistyle.Sanitize(formLine)); got != want {
+				t.Fatalf("pane %d: form line %d maps to screen lines %d-%d showing %q, want %q", paneWidth, i, start, end, got, want)
+			}
+		}
+	}
+}
+
 func TestLiveUIRequestScrollsFocusedControlIntoView(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.TrueColor)
 	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
@@ -927,7 +968,7 @@ func TestLiveUIRequestOpensFormAtTopAndEnterRevealsOffscreenFocus(t *testing.T) 
 		Reply: reply,
 	})
 	m = updated.(*Model)
-	assertFormAtTop(t, m, "a newly opened form")
+	assertFormAtTop(t, m, "Intro", "a newly opened form")
 
 	// Every way back to the form shows it from the top as well.
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
@@ -937,7 +978,7 @@ func TestLiveUIRequestOpensFormAtTopAndEnterRevealsOffscreenFocus(t *testing.T) 
 	}
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
 	m = updated.(*Model)
-	assertFormAtTop(t, m, "returning to the form's step")
+	assertFormAtTop(t, m, "Intro", "returning to the form's step")
 
 	for i := 0; i < 100; i++ {
 		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
@@ -945,7 +986,7 @@ func TestLiveUIRequestOpensFormAtTopAndEnterRevealsOffscreenFocus(t *testing.T) 
 	}
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
 	m = updated.(*Model)
-	assertFormAtTop(t, m, "jumping to the live step with l")
+	assertFormAtTop(t, m, "Intro", "jumping to the live step with l")
 
 	// The first Enter only brings the offscreen Continue into view.
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -968,34 +1009,41 @@ func TestLiveUIRequestOpensFormAtTopAndEnterRevealsOffscreenFocus(t *testing.T) 
 	}
 }
 
-func TestLiveUIRequestEnterRevealsOffscreenFocusedOption(t *testing.T) {
-	m := liveUIFormModel(t, &model.UIStepRequest{
-		StepID: "pick-cli",
-		Title:  "Pick CLI",
-		Body:   strings.Repeat("A long explanation that fills the pane. ", 80),
-		Inputs: []model.UIInput{{
-			Kind:    "single_select",
-			ID:      "cli",
-			Prompt:  "CLI",
-			Options: []string{"claude", "codex"},
-		}},
-		Actions: []model.UIAction{{Label: "Continue", Outcome: "continue"}},
-	})
-	// The form opened at its top; shrinking the terminal keeps it there.
-	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	m = updated.(*Model)
-	assertFormAtTop(t, m, "a form resized before its focus was shown")
+// A form that opens while follow was tailing a long step's output still opens
+// at its title.
+func TestLiveUIRequestOpensAtTopAfterFollowingAStepToItsEnd(t *testing.T) {
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	build := &StepNode{ID: "build", Type: NodeShell, Status: StatusInProgress, Parent: root}
+	confirm := &StepNode{ID: "confirm", Type: NodeUI, Status: StatusPending, Parent: root}
+	root.Children = []*StepNode{build, confirm}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.altScreen = true
+	m.running = true
+	m.followActive = true
+	m.followTail = true
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.Update(liverun.StepStateMsg{ActiveStepPrefix: "[build]"})
+	m.Update(liverun.OutputChunkMsg{StepPrefix: "[build]", Stream: "stdout", Bytes: []byte(strings.Repeat("build output\n", 200))})
+	if m.selectedNode() != build || m.detailOffset == 0 {
+		t.Fatalf("precondition: follow should show build's output at its end, selected=%v offset=%d", m.selectedNode(), m.detailOffset)
+	}
 
-	// Enter on the option submits this single-input form through Continue,
-	// which is offscreen: the first Enter only shows Continue.
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = updated.(*Model)
-	if m.liveUI == nil {
-		t.Fatal("enter should not submit through an offscreen Continue")
+	build.Status = StatusSuccess
+	confirm.Status = StatusInProgress
+	m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID:     "confirm",
+			StepPrefix: "[confirm]",
+			Title:      "Confirm",
+			Body:       strings.Repeat("A long explanation that fills the pane. ", 40),
+			Actions:    []model.UIAction{{Label: "Continue", Outcome: "continue"}},
+		},
+		Reply: make(chan model.UIStepResult, 1),
+	})
+	if m.selectedNode() != confirm {
+		t.Fatalf("follow should select the form's step, got %v", m.selectedNode())
 	}
-	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "[ Continue ]") {
-		t.Fatalf("enter should bring Continue on screen, got:\n%s", view)
-	}
+	assertFormAtTop(t, m, "Confirm", "a form opened after following a step to its end")
 }
 
 func TestLiveUIRequestSinglePickerEnterChecksContinueNotOption(t *testing.T) {
@@ -1062,7 +1110,7 @@ func TestLiveUIRequestEnterOnOffscreenInputMovesFocus(t *testing.T) {
 	m.liveUIReply = reply
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = updated.(*Model)
-	assertFormAtTop(t, m, "a long form")
+	assertFormAtTop(t, m, "Pick CLI", "a long form")
 
 	// Enter on an input only moves focus, so it is never held back.
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -1101,7 +1149,7 @@ func TestLiveUIRequestFirstTerminalSizeKeepsFormAtTop(t *testing.T) {
 
 	updated, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = updated.(*Model)
-	assertFormAtTop(t, m, "the first terminal size")
+	assertFormAtTop(t, m, "Intro", "the first terminal size")
 }
 
 // firstSizeBodySentences makes a body whose Continue fits the fallback
@@ -1109,11 +1157,19 @@ func TestLiveUIRequestFirstTerminalSizeKeepsFormAtTop(t *testing.T) {
 const firstSizeBodySentences = 20
 
 // assertFormAtTop fails unless the live form shows its title.
-func assertFormAtTop(t *testing.T, m *Model, when string) {
+// assertFormAtTop fails unless the detail pane shows its document from the
+// first line and the form's first line is its title.
+func assertFormAtTop(t *testing.T, m *Model, title, when string) {
 	t.Helper()
 	view := tuistyle.Sanitize(m.View())
-	if !strings.Contains(view, "Current form") || !strings.Contains(view, "A long explanation") {
-		t.Fatalf("%s should open at the form's title, got:\n%s", when, view)
+	top := tuistyle.Sanitize(m.liveUIDetailLines(m.rightPaneWidth())[0])
+	if !strings.Contains(view, top) {
+		t.Fatalf("%s should show the detail from its first line %q, got:\n%s", when, top, view)
+	}
+	rows := strings.Split(view, "\n")
+	label := slices.IndexFunc(rows, func(row string) bool { return strings.HasSuffix(row, "▎ "+currentFormLabel) })
+	if label < 0 || label+1 >= len(rows) || !strings.HasSuffix(rows[label+1], "▎ "+title) {
+		t.Fatalf("%s should show the title %q as the form's first line, got:\n%s", when, title, view)
 	}
 }
 

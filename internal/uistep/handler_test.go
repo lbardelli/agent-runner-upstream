@@ -343,6 +343,52 @@ func TestUIModelEnterOnSimplePickerSubmitsImmediately(t *testing.T) {
 	}
 }
 
+// The live-run view embeds the form's styled output as is, so the form is
+// the only place escape sequences and control characters in workflow text
+// are removed.
+func TestUIModelStripsControlSequencesFromRequestText(t *testing.T) {
+	// With no color profile, the form emits no styling of its own, so any
+	// escape sequence in the output came from the request.
+	previous := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.Ascii)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previous) })
+
+	const injected = "\x1b[31m\x1b[2J\x1b]0;pwned\x07\u009b1m\a\r"
+	m := newModel(&model.UIStepRequest{
+		StepID: "pick-cli",
+		Title:  "Title" + injected,
+		Body:   "Body" + injected,
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "Prompt" + injected,
+			Options: []string{"First" + injected, "Second" + injected},
+		}},
+		Actions: []model.UIAction{
+			{Label: "Go" + injected, Outcome: "continue"},
+			{Label: "Stop" + injected, Outcome: "cancel"},
+		},
+	})
+
+	for name, view := range map[string]string{"option focused": m.View(), "action focused": focusAction(m)} {
+		for _, want := range []string{"Title", "Body", "Prompt", "First", "Second", "Go", "Stop"} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("%s: form lost %q:\n%q", name, want, view)
+			}
+		}
+		for _, r := range view {
+			if r != '\n' && (r < 0x20 || (r >= 0x7f && r <= 0x9f)) {
+				t.Fatalf("%s: form passed control character %U through from the request:\n%q", name, r, view)
+			}
+		}
+	}
+}
+
+func focusAction(m *uiModel) string {
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	return next.(*uiModel).View()
+}
+
 func adapterRequest() *model.UIStepRequest {
 	return &model.UIStepRequest{
 		StepID: "pick-cli",

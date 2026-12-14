@@ -25,6 +25,7 @@ func ExecuteUIStep(step *model.Step, ctx *model.ExecutionContext, log Logger) (S
 		emitUIEnd(ctx, prefix, startTime, step, "failed", "", err)
 		return OutcomeFailed, err
 	}
+	request.StepPrefix = prefix
 	var result model.UIStepResult
 	if ctx.UIStepHandler != nil {
 		result, err = ctx.UIStepHandler(&request)

@@ -117,11 +117,14 @@ type UIInput struct {
 }
 
 type UIStepRequest struct {
-	StepID  string
-	Title   string
-	Body    string
-	Actions []UIAction
-	Inputs  []UIInput
+	StepID string
+	// StepPrefix is the step's audit prefix, which locates it in a run's
+	// step tree even when the step ID is repeated in nested workflows.
+	StepPrefix string
+	Title      string
+	Body       string
+	Actions    []UIAction
+	Inputs     []UIInput
 }
 
 type UIStepResult struct {
