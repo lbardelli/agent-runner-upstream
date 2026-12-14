@@ -1,6 +1,7 @@
 package uistep
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
@@ -22,8 +23,8 @@ func TestUIModelRendersInputsAndActionsTogether(t *testing.T) {
 			t.Fatalf("View() missing %q:\n%s", want, view)
 		}
 	}
-	if strings.Contains(view, "Continue") {
-		t.Fatalf("simple picker should not render a Continue button:\n%s", view)
+	if !strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("single-input form should render its Continue button:\n%s", view)
 	}
 	if strings.Contains(view, "Option") || strings.Contains(view, "Select") {
 		t.Fatalf("View() should not render keyboard hints inline:\n%s", view)
@@ -39,22 +40,82 @@ func TestUIModelHighlightsFocusedOptionAndButton(t *testing.T) {
 		m := newModel(cancelableAdapterRequest())
 
 		view := m.View()
-		if want := tuistyle.FocusedOptionRow.Render(tuistyle.FocusedSelectorPrefix + " claude"); !strings.Contains(view, want) {
-			t.Fatalf("dark=%v: focused option should be highlighted with %q, got:\n%q", dark, want, view)
+		if line := lineContaining(view, "claude"); !hasBackground(line) {
+			t.Fatalf("dark=%v: focused option should carry a background highlight, got %q", dark, line)
 		}
-		if want := tuistyle.ButtonStyle.Render("[ Continue ]"); !strings.Contains(view, want) {
-			t.Fatalf("dark=%v: unfocused button should stay visible as %q, got:\n%q", dark, want, view)
+		if line := lineContaining(view, "codex"); hasBackground(line) {
+			t.Fatalf("dark=%v: unfocused option should not carry a background, got %q", dark, line)
+		}
+		if seg := segmentContaining(view, "Continue"); hasBackground(seg) {
+			t.Fatalf("dark=%v: unfocused button should not carry a background, got %q", dark, seg)
 		}
 
 		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
 		view = next.(*uiModel).View()
-		if want := tuistyle.FocusedButton.Render("[ Continue ]"); !strings.Contains(view, want) {
-			t.Fatalf("dark=%v: focused button should be highlighted with %q, got:\n%q", dark, want, view)
+		if seg := segmentContaining(view, "Continue"); !hasBackground(seg) {
+			t.Fatalf("dark=%v: focused button should carry a background highlight, got %q", dark, seg)
 		}
-		if want := tuistyle.SelectedSelectorPrefix + " claude"; !strings.Contains(tuistyle.Sanitize(view), want) {
-			t.Fatalf("dark=%v: unfocused input should keep its selection marker %q, got:\n%s", dark, want, tuistyle.Sanitize(view))
+		if seg := segmentContaining(view, "Cancel"); hasBackground(seg) {
+			t.Fatalf("dark=%v: unfocused button should not carry a background, got %q", dark, seg)
+		}
+		if line := lineContaining(view, "claude"); hasBackground(line) {
+			t.Fatalf("dark=%v: option should lose its highlight when focus leaves the input, got %q", dark, line)
 		}
 	}
+}
+
+func TestUIModelSingleInputFormTabFocusesContinue(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	m := newModel(adapterRequest())
+	if got := strings.Join(m.HelpParts(), " "); !strings.Contains(got, "tab focus") {
+		t.Fatalf("single-input form should offer tab focus, got %q", got)
+	}
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = next.(*uiModel)
+	if seg := segmentContaining(m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("tab should focus the Continue button, got %q", seg)
+	}
+
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(*uiModel)
+	if cmd == nil || m.Result().Outcome != "continue" || m.Result().Inputs["cli"] != "claude" {
+		t.Fatalf("enter on Continue should submit continue with claude, got %+v", m.Result())
+	}
+}
+
+// hasBackground reports whether s contains an SGR sequence that sets a
+// background color.
+func hasBackground(s string) bool {
+	return backgroundSGR.MatchString(s)
+}
+
+var backgroundSGR = regexp.MustCompile(`\x1b\[(?:\d+;)*48;`)
+
+func lineContaining(view, text string) string {
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(tuistyle.Sanitize(line), text) {
+			return line
+		}
+	}
+	return ""
+}
+
+// segmentContaining returns the styled run that renders text: from the last
+// SGR sequence before it through the end of text.
+func segmentContaining(view, text string) string {
+	line := lineContaining(view, text)
+	idx := strings.Index(line, text)
+	if idx < 0 {
+		return ""
+	}
+	start := strings.LastIndex(line[:idx], "\x1b[")
+	if start < 0 {
+		start = 0
+	}
+	return line[start : idx+len(text)]
 }
 
 func TestNewHandlerNilRequestReturnsError(t *testing.T) {

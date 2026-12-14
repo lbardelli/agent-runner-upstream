@@ -170,9 +170,6 @@ func (m *Model) HelpParts() []string {
 }
 
 func (m *Model) elementCount() int {
-	if m.isSimplePicker() {
-		return len(m.req.Inputs)
-	}
 	return len(m.req.Inputs) + len(m.req.Actions)
 }
 
@@ -301,16 +298,13 @@ func (m *Model) View() string {
 		b.WriteString("\n")
 	}
 
-	if !m.isSimplePicker() {
-		labels := make([]string, len(m.req.Actions))
-		for i, action := range m.req.Actions {
-			labels[i] = tuistyle.Sanitize(action.Label)
-		}
-		b.WriteString(tuistyle.RenderButtonRow(labels, m.focus-len(m.req.Inputs), 0))
-
-		if len(m.req.Actions) > 0 {
-			b.WriteString("\n")
-		}
+	labels := make([]string, len(m.req.Actions))
+	for i, action := range m.req.Actions {
+		labels[i] = tuistyle.Sanitize(action.Label)
+	}
+	b.WriteString(tuistyle.RenderButtonRow(labels, m.focus-len(m.req.Inputs), 0))
+	if len(m.req.Actions) > 0 {
+		b.WriteString("\n")
 	}
 	return b.String()
 }

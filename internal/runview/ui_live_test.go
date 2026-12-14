@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -613,34 +614,129 @@ func TestLiveUIRequestKeepsFocusedButtonHighlight(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.TrueColor)
 	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
 
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Stop", Outcome: "stop"},
+		},
+	})
+
+	view := m.View()
+	if seg := styledSegment(view, "Continue"); !hasBackground(seg) {
+		t.Fatalf("embedded form should keep the focused button highlight, got %q", seg)
+	}
+	if seg := styledSegment(view, "Stop"); hasBackground(seg) {
+		t.Fatalf("unfocused button should not carry a background, got %q", seg)
+	}
+}
+
+func TestLiveUIRequestKeepsFocusHighlightWhenNarrowPaneWraps(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "CLI",
+			Options: []string{"claude with a very long name", "codex"},
+		}},
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Stop", Outcome: "stop"},
+		},
+	})
+	// A 23-column detail pane leaves 20 columns for the form body, so both
+	// the focused option and the button row must wrap.
+	const paneWidth = 23
+
+	view := strings.Join(m.liveUIDetailLines(paneWidth), "\n")
+	for _, word := range []string{"claude", "name"} {
+		if seg := styledSegment(view, word); !hasBackground(seg) {
+			t.Fatalf("wrapped focused option should keep its highlight on %q, got %q\n%s", word, seg, tuistyle.Sanitize(view))
+		}
+	}
+	if seg := styledSegment(view, "codex"); hasBackground(seg) {
+		t.Fatalf("unfocused option should not carry a background, got %q", seg)
+	}
+
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = updated.(*Model)
+	view = strings.Join(m.liveUIDetailLines(paneWidth), "\n")
+	for _, line := range strings.Split(view, "\n") {
+		if !strings.HasPrefix(tuistyle.Sanitize(line), "▎") {
+			continue
+		}
+		if w := lipgloss.Width(line); w > paneWidth {
+			t.Fatalf("line is %d columns, wider than the %d-column pane: %q", w, paneWidth, tuistyle.Sanitize(line))
+		}
+	}
+	if seg := styledSegment(view, "Continue"); !hasBackground(seg) {
+		t.Fatalf("wrapped focused button should keep its highlight, got %q\n%s", seg, tuistyle.Sanitize(view))
+	}
+	if seg := styledSegment(view, "Stop"); hasBackground(seg) {
+		t.Fatalf("unfocused button should not carry a background, got %q", seg)
+	}
+	if seg := styledSegment(view, "name"); hasBackground(seg) {
+		t.Fatalf("highlight should not leak past the option once focus moves, got %q", seg)
+	}
+}
+
+func liveUIFormModel(t *testing.T, req *model.UIStepRequest) *Model {
+	t.Helper()
 	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
-	pick := &StepNode{ID: "intro-ui", Type: NodeUI, Status: StatusInProgress, Parent: root}
+	pick := &StepNode{ID: req.StepID, Type: NodeUI, Status: StatusInProgress, Parent: root}
 	root.Children = []*StepNode{pick}
 	m := newTestModel(&Tree{Root: root}, FromLiveRun)
 	m.altScreen = true
 	m.running = true
 
-	updated, _ := m.Update(&liverun.UIRequestMsg{
-		Request: model.UIStepRequest{
-			StepID: "intro-ui",
-			Title:  "Intro",
-			Actions: []model.UIAction{
-				{Label: "Continue", Outcome: "continue"},
-				{Label: "Stop", Outcome: "stop"},
-			},
-		},
-		Reply: make(chan model.UIStepResult, 1),
-	})
-	m = updated.(*Model)
-
-	view := m.View()
-	if want := tuistyle.FocusedButton.Render("[ Continue ]"); !strings.Contains(view, want) {
-		t.Fatalf("embedded form should keep the focused button highlight %q, got:\n%q", want, view)
-	}
-	if !strings.Contains(tuistyle.Sanitize(view), "[ Stop ]") {
-		t.Fatalf("embedded form should show the unfocused button, got:\n%s", tuistyle.Sanitize(view))
-	}
+	updated, _ := m.Update(&liverun.UIRequestMsg{Request: *req, Reply: make(chan model.UIStepResult, 1)})
+	return updated.(*Model)
 }
+
+var backgroundSGR = regexp.MustCompile(`\x1b\[(?:\d+;)*48;`)
+
+// hasBackground reports whether s contains an SGR sequence that sets a
+// background color.
+func hasBackground(s string) bool {
+	return backgroundSGR.MatchString(s)
+}
+
+func lineWithText(view, text string) string {
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(tuistyle.Sanitize(line), text) {
+			return line
+		}
+	}
+	return ""
+}
+
+// styledSegment returns the styling in effect for text on its line: every
+// SGR sequence since the last reset before it, followed by text.
+func styledSegment(view, text string) string {
+	line := lineWithText(view, text)
+	idx := strings.Index(line, text)
+	if idx < 0 {
+		return ""
+	}
+	prefix := line[:idx]
+	var active []string
+	for _, sgr := range sgrSequence.FindAllString(prefix, -1) {
+		if sgr == "\x1b[0m" || sgr == "\x1b[m" {
+			active = active[:0]
+			continue
+		}
+		active = append(active, sgr)
+	}
+	return strings.Join(active, "") + text
+}
+
+var sgrSequence = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
 func TestLiveUIRequestEscUsesRunViewQuitConfirmationAtTopLevel(t *testing.T) {
 	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}

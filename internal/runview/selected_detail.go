@@ -2,10 +2,12 @@ package runview
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/codagent/agent-runner/internal/exec"
 	"github.com/codagent/agent-runner/internal/model"
 	"github.com/codagent/agent-runner/internal/tuistyle"
@@ -741,8 +743,8 @@ func detailRailStyle(kind detailRailKind) lipgloss.Style {
 	}
 }
 
-// wrappedStyledLines keeps pre-rendered lines that fit the width with their
-// styling, and falls back to plain wrapping for any line that does not.
+// wrappedStyledLines wraps pre-rendered lines to the width while keeping
+// their ANSI styling, so focus highlights survive a narrow pane.
 func wrappedStyledLines(text string, width int) []string {
 	if width < 1 {
 		width = 1
@@ -753,7 +755,30 @@ func wrappedStyledLines(text string, width int) []string {
 			lines = append(lines, line)
 			continue
 		}
-		lines = append(lines, wrappedPlainLines(line, width)...)
+		lines = append(lines, carrySGR(strings.Split(ansi.Wrap(line, width, ""), "\n"))...)
+	}
+	return lines
+}
+
+var sgrPattern = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
+
+// carrySGR makes each wrapped line self-contained: styling still open at the
+// end of a line is closed there and reopened at the start of the next one.
+func carrySGR(lines []string) []string {
+	var active string
+	for i, line := range lines {
+		line = active + line
+		for _, sgr := range sgrPattern.FindAllString(lines[i], -1) {
+			if sgr == "\x1b[m" || sgr == "\x1b[0m" {
+				active = ""
+				continue
+			}
+			active += sgr
+		}
+		if active != "" {
+			line += "\x1b[0m"
+		}
+		lines[i] = line
 	}
 	return lines
 }
