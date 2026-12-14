@@ -680,10 +680,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// ---- Keyboard / mouse ----
 
 	case tea.KeyMsg:
-		if m.quitConfirming {
+		if m.quitConfirming || m.showLegend || m.showSummary || m.suspended || !m.altScreen {
 			return m.handleKey(msg)
 		}
-		if m.liveUI != nil && m.liveUIVisible() {
+		if m.liveUIVisible() {
 			return m.handleLiveUIKey(msg)
 		}
 		return m.handleKey(msg)
@@ -708,7 +708,7 @@ func (m *Model) handleUIRequestMsg(msg *liverun.UIRequestMsg) (tea.Model, tea.Cm
 	m.liveUIReply = msg.Reply
 	m.refreshData()
 	if m.followActive {
-		m.applyAutoFollowToInProgress()
+		m.applyAutoFollowCursor()
 	}
 	m.rebuildDetail()
 	if m.liveUIVisible() {
@@ -793,10 +793,16 @@ func (m *Model) handleLiveUIKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Enter never fires an action whose button the user cannot see: while
 	// that button is offscreen, Enter only scrolls it into view. An Enter
 	// that moves focus goes through, and the new focus is shown below.
-	if action, ok := m.liveUI.EnterAction(); ok && msg.String() == "enter" {
-		if button := actionFormLine(action); !m.liveUILineInView(button) {
-			m.scrollLiveUILineIntoView(button)
-			return m, nil
+	if msg.String() == "enter" {
+		if action, ok := m.liveUI.EnterAction(); ok {
+			current, target, rendered := m.liveUILineOffsets(actionFormLine(action))
+			if !rendered {
+				return m, nil
+			}
+			if current != target {
+				m.detailOffset = target
+				return m, nil
+			}
 		}
 	}
 
@@ -854,17 +860,21 @@ func (m *Model) liveUIVisible() bool {
 		return false
 	}
 	active := m.liveUINode()
-	if active == nil {
-		return true
-	}
-	return m.selectedNode() == active
+	return active != nil && m.selectedNode() == active
 }
 
 func (m *Model) liveUINode() *StepNode {
 	if m.liveUIStepID == "" {
 		return nil
 	}
-	return findDeepestInProgressUI(m.tree.Root, m.liveUIStepID)
+	if active := findDeepestInProgressUI(m.tree.Root, m.liveUIStepID); active != nil {
+		return active
+	}
+	// Step-state notifications also arrive when the audit trail is unavailable.
+	if active := m.tree.FindByPrefix(m.activeStepPrefix); active != nil && active.Type == NodeUI && active.ID == m.liveUIStepID {
+		return active
+	}
+	return nil
 }
 
 func (m *Model) followLiveUI() {
@@ -1565,7 +1575,6 @@ func (m *Model) liveUIDetailLines(width int) []string {
 // returns the form's layout and a function giving the first and last screen
 // lines of a form line.
 func (m *Model) liveUIDetail(width int) (lines []string, layout uistep.Layout, span func(formLine int) (start, end int)) {
-	span = func(int) (int, int) { return 0, 0 }
 	if m.liveUI == nil {
 		return nil, layout, span
 	}
@@ -1614,45 +1623,47 @@ func actionFormLine(action int) func(uistep.Layout) int {
 // that shows the form's focused control. It is not a user scroll, so it
 // leaves the workflow's follow state alone.
 func (m *Model) scrollLiveUIFocusIntoView() {
-	m.scrollLiveUILineIntoView(focusedFormLine)
-}
-
-func (m *Model) scrollLiveUILineIntoView(formLine func(uistep.Layout) int) {
 	if !m.liveUIVisible() {
 		return
 	}
-	_, m.detailOffset = m.liveUILineOffsets(formLine)
+	if _, target, rendered := m.liveUILineOffsets(focusedFormLine); rendered {
+		m.detailOffset = target
+	}
 }
 
 // liveUIFocusInView reports whether the visible live form shows its focused
 // control.
 func (m *Model) liveUIFocusInView() bool {
-	return m.liveUILineInView(focusedFormLine)
-}
-
-func (m *Model) liveUILineInView(formLine func(uistep.Layout) int) bool {
 	if !m.liveUIVisible() {
 		return false
 	}
-	current, target := m.liveUILineOffsets(formLine)
-	return current == target
+	current, target, rendered := m.liveUILineOffsets(focusedFormLine)
+	return rendered && current == target
 }
 
 // liveUILineOffsets returns the detail offset in effect and the nearest
 // offset that shows the chosen form line. A line taller than the viewport
-// is shown from its first screen line.
-func (m *Model) liveUILineOffsets(formLine func(uistep.Layout) int) (current, target int) {
-	lines, layout, span := m.liveUIDetail(m.rightPaneWidth())
+// is shown from its first screen line. The offsets are valid only when the
+// form is rendered and the pane has room beyond the detail rail.
+func (m *Model) liveUILineOffsets(formLine func(uistep.Layout) int) (current, target int, rendered bool) {
+	width := m.rightPaneWidth()
+	if width <= 2 {
+		return 0, 0, false
+	}
+	lines, layout, span := m.liveUIDetail(width)
+	if span == nil {
+		return 0, 0, false
+	}
 	start, end := span(formLine(layout))
 	height := m.bodyHeight()
 	current = min(m.detailOffset, max(0, len(lines)-height))
 	switch {
 	case start < current:
-		return current, start
+		return current, start, true
 	case end >= current+height:
-		return current, min(end-height+1, start)
+		return current, min(end-height+1, start), true
 	}
-	return current, current
+	return current, current, true
 }
 
 // rightPaneWidth estimates the right-pane width for selected-detail line

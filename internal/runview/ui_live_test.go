@@ -297,6 +297,66 @@ func TestLiveUIRequestPreservesPausedSelectionUntilJumpToLive(t *testing.T) {
 	}
 }
 
+func TestLiveUIRequestWithoutAuditCanOnlySubmitOnItsStep(t *testing.T) {
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	other := &StepNode{ID: "prepare", Type: NodeShell, Status: StatusPending, Parent: root}
+	pick := &StepNode{ID: "confirm", Type: NodeUI, Status: StatusPending, Parent: root}
+	root.Children = []*StepNode{other, pick}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.sessionDir = t.TempDir()
+	m.altScreen = true
+	m.running = true
+	m.setSelected(other)
+
+	m.Update(liverun.StepStateMsg{ActiveStepPrefix: "confirm"})
+	reply := make(chan model.UIStepResult, 1)
+	m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID:  pick.ID,
+			Title:   "Confirm",
+			Actions: []model.UIAction{{Label: "Continue", Outcome: "continue"}},
+		},
+		Reply: reply,
+	})
+
+	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("paused selection should show the other step, got:\n%s", view)
+	}
+	enter := tea.KeyMsg{Type: tea.KeyEnter}
+	m.Update(enter)
+	select {
+	case got := <-reply:
+		t.Fatalf("enter submitted an unrendered form: %+v", got)
+	default:
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("jumping to the active step should show Continue, got:\n%s", view)
+	}
+	summary := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}}
+	m.Update(summary)
+	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "[ Continue ]") {
+		t.Fatalf("summary should cover the form, got:\n%s", view)
+	}
+	m.Update(enter)
+	select {
+	case got := <-reply:
+		t.Fatalf("enter submitted a form covered by the summary: %+v", got)
+	default:
+	}
+	m.Update(summary)
+	m.Update(enter)
+	select {
+	case got := <-reply:
+		if got.Outcome != "continue" {
+			t.Fatalf("outcome = %q, want continue", got.Outcome)
+		}
+	default:
+		t.Fatal("enter should submit once Continue is visible")
+	}
+}
+
 func TestLiveUIFollowSurvivesRefreshWithStaleActiveStepPrefix(t *testing.T) {
 	root := &StepNode{ID: "onboarding", Type: NodeRoot, Status: StatusInProgress}
 	autonomousDemo := &StepNode{ID: "autonomous-demo", Type: NodeHeadlessAgent, Status: StatusSuccess, Parent: root}

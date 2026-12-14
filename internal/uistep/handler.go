@@ -321,8 +321,8 @@ func (m *Model) Render() (view string, layout Layout) {
 	}
 	layout.ActionLines = make([]int, len(labels))
 	focusedAction, actionFocused := m.focusedActionIndex()
+	line := strings.Count(b.String(), "\n")
 	for _, row := range buttonRows(labels, contentWidth) {
-		line := strings.Count(b.String(), "\n")
 		for i := range row.labels {
 			layout.ActionLines[row.first+i] = line
 		}
@@ -333,6 +333,7 @@ func (m *Model) Render() (view string, layout Layout) {
 		}
 		b.WriteString(tuistyle.RenderButtonRow(row.labels, focused, 0))
 		b.WriteString("\n")
+		line++
 	}
 	return b.String(), layout
 }
