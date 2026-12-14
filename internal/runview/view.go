@@ -536,7 +536,9 @@ func (m *Model) renderHelpBarWithCwd() string {
 
 func (m *Model) helpBarParts() []string {
 	if m.liveUIVisible() {
-		parts := []string{"↑↓ step", "j/k scroll", "s summary"}
+		parts := []string{"↑↓ step", "j/k scroll"}
+		parts = append(parts, m.documentApprovalHelpParts()...)
+		parts = append(parts, "s summary")
 		for _, part := range m.liveUI.HelpParts() {
 			if part == "↑↓ option" {
 				part = "←→ option"
@@ -568,6 +570,7 @@ func (m *Model) helpBarParts() []string {
 		parts = append(parts, "↑↓ step")
 	}
 	parts = append(parts, "j/k scroll")
+	parts = append(parts, m.documentApprovalHelpParts()...)
 	parts = append(parts, m.selectedNodeHelpParts(sel)...)
 
 	if !m.running {

@@ -155,6 +155,10 @@ type Model struct {
 	// its node when the audit trail does not show it in progress.
 	liveUIPrefix string
 	liveUIReply  chan<- model.UIStepResult
+	// documentPreview holds a pending approval's document text while
+	// documentPreviewShown shows it below the form.
+	documentPreview      string
+	documentPreviewShown bool
 }
 
 // ResumeAgentCLI returns the agent CLI name captured from a ResumeMsg in
@@ -626,6 +630,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case *liverun.UIRequestMsg:
 		return m.handleUIRequestMsg(msg)
 
+	case documentEditorClosedMsg:
+		return m.handleDocumentEditorClosed(msg)
+
 	case deferredAltScreenMsg:
 		cmd := m.handleDeferredAltScreen()
 		return m, cmd
@@ -683,13 +690,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// ---- Keyboard / mouse ----
 
 	case tea.KeyMsg:
-		if m.quitConfirming || m.showLegend || m.showSummary || m.suspended || !m.altScreen {
-			return m.handleKey(msg)
-		}
-		if m.liveUIVisible() {
-			return m.handleLiveUIKey(msg)
-		}
-		return m.handleKey(msg)
+		return m.handleKeyMsg(msg)
 
 	case tea.MouseMsg:
 		m.handleMouse(msg)
@@ -705,8 +706,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// handleKeyMsg routes a key to an open overlay, a pending document approval,
+// the visible live form, or the run view itself, in that order.
+func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.quitConfirming || m.showLegend || m.showSummary || m.suspended || !m.altScreen {
+		return m.handleKey(msg)
+	}
+	if mdl, cmd, handled := m.handleDocumentApprovalKey(msg); handled {
+		return mdl, cmd
+	}
+	if m.liveUIVisible() {
+		return m.handleLiveUIKey(msg)
+	}
+	return m.handleKey(msg)
+}
+
 func (m *Model) handleUIRequestMsg(msg *liverun.UIRequestMsg) (tea.Model, tea.Cmd) {
 	m.liveUI = uistep.NewModel(&msg.Request)
+	m.hideDocumentPreview()
 	m.liveUIStepID = msg.Request.StepID
 	m.liveUIPrefix = msg.Request.StepPrefix
 	m.liveUIReply = msg.Reply
@@ -806,17 +823,24 @@ func (m *Model) handleLiveUIKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.scrollLiveUIFocusIntoView()
 	}
 	if m.liveUI != nil && m.liveUI.Done() {
-		result := m.liveUI.Result()
-		reply := m.liveUIReply
-		m.liveUI = nil
-		m.liveUIStepID = ""
-		m.liveUIPrefix = ""
-		m.liveUIReply = nil
-		if reply != nil {
-			reply <- result
-		}
+		m.resolveLiveUI()
 	}
 	return m, nil
+}
+
+// resolveLiveUI sends the finished form's result to the waiting step and
+// clears the form.
+func (m *Model) resolveLiveUI() {
+	result := m.liveUI.Result()
+	reply := m.liveUIReply
+	m.liveUI = nil
+	m.liveUIStepID = ""
+	m.liveUIPrefix = ""
+	m.liveUIReply = nil
+	m.hideDocumentPreview()
+	if reply != nil {
+		reply <- result
+	}
 }
 
 // holdEnterForOffscreenAction keeps Enter from firing an action whose button
@@ -1392,7 +1416,7 @@ func (m *Model) selectedDetailDocument(width int) detailDocument {
 	}
 	m.hydrateGuardedResponse(node)
 	m.hydrateGuardedResponse(previous)
-	return buildDetailDocument(node, detailBuildOptions{
+	doc := buildDetailDocument(node, detailBuildOptions{
 		width:         width,
 		loadedFull:    node != nil && m.loadedFull[node.NodeKey()],
 		inputExpanded: expanded,
@@ -1402,6 +1426,8 @@ func (m *Model) selectedDetailDocument(width int) detailDocument {
 		resumeReady:   m.canResumeAgentSession(node),
 		resolverCfg:   m.resolverCfg,
 	})
+	m.addDocumentPreview(&doc, node)
+	return doc
 }
 
 // hydrateGuardedResponse resolves the final response of the agent execution

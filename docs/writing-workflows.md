@@ -206,6 +206,33 @@ UI steps render inside the live run TUI.
 
 `capture` stores UI inputs as a map. `outcome_capture` stores the selected action outcome as a string. UI steps require a TTY.
 
+### Document approvals
+
+A UI step that asks the user to sign off on a file names it with `document`. The step must also have an action whose outcome is `approve`.
+
+```yaml
+- id: approve-brief
+  mode: ui
+  title: "Approve the brief"
+  document: "{{brief_path}}"
+  actions:
+    - label: "Approve"
+      outcome: approve
+    - label: "Reject"
+      outcome: reject
+  outcome_capture: decision
+```
+
+`document` is interpolated. A relative path resolves against the run's working directory, as it would for a shell step. The step fails if the file does not exist.
+
+While the run waits on the approval, these keys work from any row of the live run view:
+
+- `a` approves.
+- `p` shows the document below the form, or hides it again.
+- `o` opens the document in `$VISUAL`, or `$EDITOR` if `$VISUAL` is not set. The run view comes back when the editor exits.
+
+The step's `step_end` audit event records `document` (the absolute path) and `document_sha256` (the file's hash when the decision was made) next to `ui_outcome`.
+
 ## Loops
 
 Counted loop:

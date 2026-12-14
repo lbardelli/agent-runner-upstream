@@ -13,6 +13,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/google/go-cmp/cmp"
 	"github.com/muesli/termenv"
 
 	iexec "github.com/codagent/agent-runner/internal/exec"
@@ -1670,5 +1671,208 @@ func TestLiveFollowRepairRecoveryCollapsesToCheckAndMovesOn(t *testing.T) {
 	joined := strings.Join(rows, "\n")
 	if strings.Contains(joined, "attempt 1") || strings.Contains(joined, "rerun 1") {
 		t.Fatalf("attempt children stayed expanded after recovery:\n%s", joined)
+	}
+}
+
+// documentApprovalModel opens a document approval in a live run, then
+// selects the step before it, so the approval is pending but not visible.
+func documentApprovalModel(t *testing.T, document, body string) (*Model, chan model.UIStepResult, *StepNode) {
+	t.Helper()
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	draft := &StepNode{ID: "draft", Type: NodeShell, Status: StatusSuccess, Parent: root}
+	approval := &StepNode{ID: "approve-brief", Type: NodeUI, Status: StatusInProgress, Parent: root}
+	root.Children = []*StepNode{draft, approval}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.altScreen = true
+	m.running = true
+	m.followActive = true
+	m.followTail = true
+
+	reply := make(chan model.UIStepResult, 1)
+	updated, _ := m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID:   "approve-brief",
+			Title:    "Approve the brief",
+			Body:     body,
+			Document: document,
+			Actions: []model.UIAction{
+				{Label: "Reject", Outcome: "reject"},
+				{Label: "Approve", Outcome: model.UIApproveOutcome},
+			},
+		},
+		Reply: reply,
+	})
+	m = updated.(*Model)
+	if m.selectedNode() != approval {
+		t.Fatalf("setup: selected %v, want the approval step", m.selectedNode())
+	}
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyUp})
+	if m.selectedNode() != draft {
+		t.Fatalf("setup: selected %v, want draft", m.selectedNode())
+	}
+	return m, reply, approval
+}
+
+func pressKey(m *Model, key tea.KeyMsg) *Model {
+	updated, _ := m.Update(key)
+	return updated.(*Model)
+}
+
+func runeKey(r rune) tea.KeyMsg {
+	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}
+}
+
+func writeDocument(t *testing.T, text string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "brief.md")
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLiveDocumentApprovalApprovesWithOneKeyFromAnyRow(t *testing.T) {
+	m, reply, _ := documentApprovalModel(t, writeDocument(t, "brief\n"), "")
+
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "a approve") {
+		t.Fatalf("a pending approval should advertise its approve key on any row:\n%s", view)
+	}
+
+	m = pressKey(m, runeKey('a'))
+
+	select {
+	case got := <-reply:
+		if got.Outcome != model.UIApproveOutcome {
+			t.Fatalf("outcome = %q, want approve even though Reject is the focused button", got.Outcome)
+		}
+	default:
+		t.Fatal("a should approve the pending document")
+	}
+	if m.liveUI != nil {
+		t.Fatal("live UI state should clear after approval")
+	}
+	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "a approve") {
+		t.Fatalf("approve key should leave the help once the approval resolves:\n%s", view)
+	}
+}
+
+func TestLiveUIRequestWithoutDocumentHasNoApproveKey(t *testing.T) {
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID:  "pick",
+		Title:   "Pick",
+		Actions: []model.UIAction{{Label: "Approve", Outcome: model.UIApproveOutcome}},
+	})
+	reply := make(chan model.UIStepResult, 1)
+	m.liveUIReply = reply
+
+	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "a approve") || strings.Contains(view, "p preview") {
+		t.Fatalf("a form without a document should not advertise approval keys:\n%s", view)
+	}
+	m = pressKey(m, runeKey('a'))
+	select {
+	case got := <-reply:
+		t.Fatalf("a resolved a form without a document: %+v", got)
+	default:
+	}
+	if m.liveUI == nil {
+		t.Fatal("form without a document should stay pending")
+	}
+}
+
+func TestLiveDocumentApprovalPreviewShowsDocumentBesideForm(t *testing.T) {
+	doc := writeDocument(t, "# Brief\n\nShip the approve key.\n")
+	m, reply, approval := documentApprovalModel(t, doc, "")
+
+	m = pressKey(m, runeKey('p'))
+
+	if m.selectedNode() != approval {
+		t.Fatalf("preview should select the approval step, got %v", m.selectedNode())
+	}
+	view := tuistyle.Sanitize(m.View())
+	// The temporary path wraps in the pane, so only its file name is checked.
+	for _, want := range []string{"Document:", "brief.md", "Document preview", "Ship the approve key.", "p hide preview", "a approve"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("preview view missing %q:\n%s", want, view)
+		}
+	}
+	if strings.Index(view, "Current form") > strings.Index(view, "Document preview") {
+		t.Fatalf("preview should follow the form, not displace it:\n%s", view)
+	}
+
+	m = pressKey(m, runeKey('p'))
+	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "Ship the approve key.") || !strings.Contains(view, "p preview") {
+		t.Fatalf("second p should hide the preview:\n%s", view)
+	}
+	select {
+	case got := <-reply:
+		t.Fatalf("previewing resolved the approval: %+v", got)
+	default:
+	}
+}
+
+func TestLiveDocumentApprovalPreviewScrollsBelowATallForm(t *testing.T) {
+	evidence := strings.Repeat("- evidence line\n", 80)
+	m, _, _ := documentApprovalModel(t, writeDocument(t, "Ship the approve key.\n"), evidence)
+
+	m = pressKey(m, runeKey('p'))
+
+	view := tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "Document preview") || !strings.Contains(view, "Ship the approve key.") {
+		t.Fatalf("preview below a tall form should be scrolled into view:\n%s", view)
+	}
+}
+
+func TestLiveDocumentApprovalPreviewReloadsAfterEditor(t *testing.T) {
+	t.Setenv("VISUAL", "true")
+	doc := writeDocument(t, "first draft\n")
+	m, _, _ := documentApprovalModel(t, doc, "")
+	m = pressKey(m, runeKey('p'))
+
+	updated, cmd := m.Update(runeKey('o'))
+	m = updated.(*Model)
+	if cmd == nil {
+		t.Fatal("o should hand the terminal to the editor")
+	}
+	if err := os.WriteFile(doc, []byte("edited in the editor\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	updated, _ = m.Update(documentEditorClosedMsg{})
+	m = updated.(*Model)
+
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "edited in the editor") || strings.Contains(view, "first draft") {
+		t.Fatalf("preview should show the document as the editor left it:\n%s", view)
+	}
+}
+
+func TestLiveDocumentApprovalOpenWithoutEditorExplainsWhy(t *testing.T) {
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", "")
+	m, _, _ := documentApprovalModel(t, writeDocument(t, "brief\n"), "")
+
+	updated, cmd := m.Update(runeKey('o'))
+	m = updated.(*Model)
+
+	if cmd != nil {
+		t.Fatal("o without an editor should not start a process")
+	}
+	if view := tuistyle.Sanitize(m.View()); !strings.Contains(view, "$EDITOR") {
+		t.Fatalf("o without an editor should say how to set one:\n%s", view)
+	}
+}
+
+func TestDocumentEditorCommandPrefersVisualAndKeepsArguments(t *testing.T) {
+	env := map[string]string{"VISUAL": "code -w", "EDITOR": "vi"}
+	cmd, ok := documentEditorCommand("/work/brief.md", func(key string) string { return env[key] })
+	if !ok {
+		t.Fatal("documentEditorCommand() found no editor")
+	}
+	if diff := cmp.Diff([]string{"code", "-w", "/work/brief.md"}, cmd.Args); diff != "" {
+		t.Fatalf("editor args mismatch (-want +got):\n%s", diff)
+	}
+
+	delete(env, "VISUAL")
+	cmd, _ = documentEditorCommand("/work/brief.md", func(key string) string { return env[key] })
+	if diff := cmp.Diff([]string{"vi", "/work/brief.md"}, cmd.Args); diff != "" {
+		t.Fatalf("EDITOR fallback args mismatch (-want +got):\n%s", diff)
 	}
 }

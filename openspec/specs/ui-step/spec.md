@@ -237,6 +237,44 @@ A UI step with `actions` and no `inputs` SHALL render its actions as the only in
 - **WHEN** a UI step declares actions but no inputs (e.g., the welcome screen)
 - **THEN** the rendered screen SHALL present the actions as the only interactive elements and existing welcome-screen behavior SHALL be preserved
 
+### Requirement: Document approval
+
+A `mode: ui` step MAY declare `document`, an interpolated path to the file the step asks the user to approve. A step that declares `document` SHALL declare an action whose outcome is `approve`; validation SHALL reject it otherwise, and SHALL reject `document` on any step that is not a UI step. At execution the path SHALL resolve against the working directory when relative, and the step SHALL fail without showing its form when the file does not exist. The form SHALL name the document above its actions.
+
+When the step resolves, its `step_end` audit event SHALL record `document` (the absolute path) and `document_sha256` (the SHA-256 of the file's content when the decision was made) alongside `ui_outcome`.
+
+While a document approval is pending in the live run view, whichever row is selected:
+
+- `a` SHALL resolve the step with outcome `approve`, whichever form control has focus.
+- `p` SHALL select the approval step and show the document's text below the form, scrolled into view, and a second `p` SHALL hide it.
+- `o` SHALL open the document in `$VISUAL`, else `$EDITOR`, and return to the run view when the editor exits, refreshing a shown preview. Without either variable it SHALL leave the step pending and say how to set one.
+
+The help bar SHALL show these keys only while a document approval is pending. Neither `p` nor `o` SHALL resolve the step.
+
+#### Scenario: Document without approve action rejected
+- **WHEN** a UI step declares `document` and no action with outcome `approve`
+- **THEN** validation fails with an error naming `document` and the `approve` outcome
+
+#### Scenario: Missing document fails the step
+- **WHEN** a UI step's `document` resolves to a path that does not exist
+- **THEN** the step fails with an error naming the path and the form is not shown
+
+#### Scenario: One key approves from another row
+- **WHEN** a document approval is pending, another row is selected, and the user presses `a`
+- **THEN** the step resolves with outcome `approve` and the run continues
+
+#### Scenario: Preview before approving
+- **WHEN** a document approval is pending and the user presses `p`
+- **THEN** the approval step is selected, the document's text shows below the form, and the step stays pending
+
+#### Scenario: Approval recorded against the approved revision
+- **WHEN** the user edits the document while the step waits and then approves it
+- **THEN** the `step_end` event records `ui_outcome: approve`, the document's path, and the SHA-256 of the edited content
+
+#### Scenario: Form without a document has no approve key
+- **WHEN** a UI step without `document` is pending and the user presses `a`
+- **THEN** the step stays pending and the help bar does not offer `a approve`
+
 ### Requirement: Live run-view navigation remains available during UI steps
 
 When a `mode: ui` step is rendered inside the live run view, it SHALL NOT behave as a modal that blocks workflow-tree navigation. The user SHALL be able to select another real tree row while the UI step remains pending. Navigating away SHALL pause active-step auto-follow, preserve the active ancestry whenever it remains inside the current manual scope, and show ordinary selected detail for the chosen row.

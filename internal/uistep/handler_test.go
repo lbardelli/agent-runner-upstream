@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/google/go-cmp/cmp"
 	"github.com/muesli/termenv"
 
 	"github.com/codagent/agent-runner/internal/model"
@@ -355,9 +356,10 @@ func TestUIModelStripsControlSequencesFromRequestText(t *testing.T) {
 
 	const injected = "\x1b[31m\x1b[2J\x1b]0;pwned\x07\u009b1m\a\r"
 	m := newModel(&model.UIStepRequest{
-		StepID: "pick-cli",
-		Title:  "Title" + injected,
-		Body:   "Body" + injected,
+		StepID:   "pick-cli",
+		Title:    "Title" + injected,
+		Body:     "Body" + injected,
+		Document: "/docs/brief.md" + injected,
 		Inputs: []model.UIInput{{
 			Kind:    "single_select",
 			ID:      "cli",
@@ -371,7 +373,7 @@ func TestUIModelStripsControlSequencesFromRequestText(t *testing.T) {
 	})
 
 	for name, view := range map[string]string{"option focused": m.View(), "action focused": focusAction(m)} {
-		for _, want := range []string{"Title", "Body", "Prompt", "First", "Second", "Go", "Stop"} {
+		for _, want := range []string{"Title", "Body", "brief.md", "Prompt", "First", "Second", "Go", "Stop"} {
 			if !strings.Contains(view, want) {
 				t.Fatalf("%s: form lost %q:\n%q", name, want, view)
 			}
@@ -381,6 +383,67 @@ func TestUIModelStripsControlSequencesFromRequestText(t *testing.T) {
 				t.Fatalf("%s: form passed control character %U through from the request:\n%q", name, r, view)
 			}
 		}
+	}
+}
+
+func TestUIModelShowsTheDocumentAwaitingApproval(t *testing.T) {
+	m := newModel(approvalRequest())
+
+	view := tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "Document: /work/docs/brief.md") {
+		t.Fatalf("approval form should name its document:\n%s", view)
+	}
+	if strings.Index(view, "Document:") > strings.Index(view, "[ Approve ]") {
+		t.Fatalf("document should be named above the buttons:\n%s", view)
+	}
+}
+
+func TestUIModelApproveResolvesWithApproveOutcomeFromAnyFocus(t *testing.T) {
+	req := approvalRequest()
+	req.Inputs = []model.UIInput{{Kind: "single_select", ID: "scope", Prompt: "Scope", Options: []string{"project", "global"}}}
+	m := newModel(req)
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})  // scope: global
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})   // Approve
+	m.Update(tea.KeyMsg{Type: tea.KeyRight}) // Reject
+	if idx, ok := m.EnterAction(); !ok || idx != 1 {
+		t.Fatalf("setup: Enter fires action %d (%v), want Reject", idx, ok)
+	}
+
+	if !m.Approve() {
+		t.Fatal("Approve() = false on a document approval")
+	}
+	if !m.Done() {
+		t.Fatal("Approve() should resolve the form")
+	}
+	want := model.UIStepResult{Outcome: model.UIApproveOutcome, Inputs: map[string]string{"scope": "global"}}
+	if diff := cmp.Diff(want, m.Result()); diff != "" {
+		t.Fatalf("Result() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestUIModelApproveIgnoresFormsWithoutDocument(t *testing.T) {
+	req := approvalRequest()
+	req.Document = ""
+	m := newModel(req)
+
+	if m.IsDocumentApproval() {
+		t.Fatal("a form without a document is not a document approval")
+	}
+	if m.Approve() || m.Done() {
+		t.Fatal("Approve() must not resolve a form without a document")
+	}
+}
+
+func approvalRequest() *model.UIStepRequest {
+	return &model.UIStepRequest{
+		StepID:   "approve-brief",
+		Title:    "Approve the brief",
+		Body:     "Read the brief, then decide.",
+		Document: "/work/docs/brief.md",
+		Actions: []model.UIAction{
+			{Label: "Approve", Outcome: model.UIApproveOutcome},
+			{Label: "Reject", Outcome: "reject"},
+		},
 	}
 }
 
