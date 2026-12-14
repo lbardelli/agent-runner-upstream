@@ -11,7 +11,9 @@ import (
 	"github.com/codagent/agent-runner/internal/audit"
 	"github.com/codagent/agent-runner/internal/model"
 	"github.com/codagent/agent-runner/internal/runlock"
+	"github.com/codagent/agent-runner/internal/runner"
 	"github.com/codagent/agent-runner/internal/stateio"
+	"github.com/codagent/agent-runner/internal/textfmt"
 )
 
 func TestCloseCommand(t *testing.T) {
@@ -112,6 +114,42 @@ func TestCloseCommand(t *testing.T) {
 			if code := dispatchRunCommand([]string{"close", "close-abandoned"}, &commandFlags{}); code != 0 {
 				t.Fatalf("close exit = %d", code)
 			}
+		}
+		assertOneAbandonedRunEnd(t, dir)
+	})
+	t.Run("closes a run with unreadable state", func(t *testing.T) {
+		dir := newRun("close-malformed")
+		if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code := dispatchRunCommand([]string{"close", "close-malformed"}, &commandFlags{}); code != 0 {
+			t.Fatalf("close exit = %d, want 0: the run was closed", code)
+		}
+		if closed, err := runlock.IsClosed(dir); err != nil || !closed {
+			t.Fatalf("closed=%v err=%v", closed, err)
+		}
+	})
+	t.Run("the cancel's repair command reaches a custom session dir", func(t *testing.T) {
+		// A run started with --session-dir, outside the project's runs.
+		dir := filepath.Join(t.TempDir(), "custom run")
+		state := model.RunState{RunID: "custom-run", WorkflowName: "missing-workflow", Abandoned: true, AbandonedExecutionSessionID: "abandoning-session"}
+		if err := stateio.WriteState(&state, dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "audit.log"), []byte("2026-07-25T00:00:00Z run_start {\"execution_session_id\":\"abandoning-session\"}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var message bytes.Buffer
+		reportAbandonFailure(&message, runner.ErrRunEndNotRecorded, dir)
+		_, command, found := strings.Cut(message.String(), "Add the missing run_end with: ")
+		quoted := textfmt.ShellQuote(dir)
+		if !found || strings.TrimSpace(command) != "agent-runner close "+quoted {
+			t.Fatalf("cancel message = %q, want the close command for %s", message.String(), quoted)
+		}
+		// The command, run as printed (its one argument unquoted), from the
+		// project directory, which does not hold the run.
+		if code := dispatchRunCommand([]string{"close", dir}, &commandFlags{}); code != 0 {
+			t.Fatalf("close exit = %d", code)
 		}
 		assertOneAbandonedRunEnd(t, dir)
 	})

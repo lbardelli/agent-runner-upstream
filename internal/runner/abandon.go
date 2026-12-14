@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/codagent/agent-runner/internal/audit"
+	"github.com/codagent/agent-runner/internal/metrics"
 	"github.com/codagent/agent-runner/internal/model"
 	"github.com/codagent/agent-runner/internal/runlock"
 	"github.com/codagent/agent-runner/internal/stateio"
@@ -137,14 +139,39 @@ func recordAbandoned(rs *runState) error {
 		return err
 	}
 	finalizeRun(rs, ResultAbandoned)
+	var auditErr error
 	recorded, _, _, err := abandonedRunEndRecorded(rs.sessionDir, sessionID)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrRunEndNotRecorded, err)
+		auditErr = fmt.Errorf("%w: %w", ErrRunEndNotRecorded, err)
+	} else if !recorded {
+		auditErr = ErrRunEndNotRecorded
 	}
-	if !recorded {
-		return ErrRunEndNotRecorded
+	return errors.Join(auditErr, abandonedMetricsSessionClosed(rs.sessionDir, sessionID))
+}
+
+// ErrMetricsNotRecorded reports an abandoned run whose run-metrics.json does
+// not record the abandoning execution session as closed. The run is otherwise
+// abandoned.
+var ErrMetricsNotRecorded = errors.New("run-metrics.json does not record the abandoned session as closed")
+
+// abandonedMetricsSessionClosed reads run-metrics.json and reports
+// ErrMetricsNotRecorded unless it records execution session sessionID closed
+// with the abandoned outcome. An empty sessionID matches any session.
+func abandonedMetricsSessionClosed(sessionDir, sessionID string) error {
+	data, err := os.ReadFile(filepath.Join(sessionDir, metrics.FileName)) // #nosec G304 -- path is the run's own metrics artifact
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrMetricsNotRecorded, err)
 	}
-	return nil
+	var artifact metrics.Artifact
+	if err := json.Unmarshal(data, &artifact); err != nil {
+		return fmt.Errorf("%w: %w", ErrMetricsNotRecorded, err)
+	}
+	for _, session := range artifact.Sessions {
+		if (sessionID == "" || session.ExecutionSessionID == sessionID) && session.Status == metrics.SessionClosed && session.Outcome == string(ResultAbandoned) {
+			return nil
+		}
+	}
+	return ErrMetricsNotRecorded
 }
 
 // ErrRunEndNotRecorded reports an abandoned run whose top-level run_end is
@@ -177,13 +204,18 @@ func abandonedRunEndRecorded(sessionDir, sessionID string) (recorded bool, log [
 	return false, log, torn, nil
 }
 
+// ErrAbandonUnknown reports that RepairAbandonedRunEnd could not read the
+// run's state to tell whether it was abandoned. It changed nothing.
+var ErrAbandonUnknown = errors.New("cannot tell whether the run was abandoned")
+
 // RepairAbandonedRunEnd appends the abandoned run_end that an abandoned run's
 // audit.log is missing, for the execution session that abandoned it. It
 // reports whether it added one: a run that was not abandoned, or whose
 // abandoned run_end is recorded, is left alone. A torn final record, the
 // remains of a partial write, is dropped first. When the log cannot be read
-// or another line does not parse, the log is left unchanged. The caller must
-// hold the run lock, as runlock.Close's whileHeld does.
+// or another line does not parse, the log is left unchanged. When the run's
+// state cannot be read, it reports ErrAbandonUnknown and changes nothing. The
+// caller must hold the run lock, as runlock.Close's whileHeld does.
 func RepairAbandonedRunEnd(sessionDir string) (bool, error) {
 	if _, err := runlock.ProveHeld(sessionDir); err != nil {
 		return false, err
@@ -193,7 +225,7 @@ func RepairAbandonedRunEnd(sessionDir string) (bool, error) {
 		return false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("%w: %w", ErrAbandonUnknown, err)
 	}
 	if !state.Abandoned {
 		return false, nil

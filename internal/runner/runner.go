@@ -678,7 +678,7 @@ func executeSteps(rs *runState, startIndex int) WorkflowResult {
 }
 
 func executeTopLevelStep(rs *runState, step *model.Step, index int, steps []model.Step, basePath []model.NestingSegment) (result WorkflowResult, terminal, rewound bool, nextIndex int) {
-	skip, err := exec.ShouldSkipStep(step.SkipIf, rs.ctx, step.ID)
+	skip, err := exec.ShouldSkipStep(step.SkipIf, rs.ctx, step.ID, rs.runner)
 	if err != nil {
 		rs.ctx.StepFailure = model.StepFailure{Kind: model.FailureStep}
 		exec.RecordPreStartFailure(rs.ctx, step, audit.BuildPrefix(nestingToAuditInfo(rs.ctx), step.ID), err)

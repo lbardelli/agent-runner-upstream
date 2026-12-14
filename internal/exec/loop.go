@@ -510,7 +510,7 @@ func executeIterationBody(
 		}
 
 		bodyStepID := steps[i].ID
-		skip, skipErr := ShouldSkipStep(steps[i].SkipIf, iterCtx, bodyStepID)
+		skip, skipErr := ShouldSkipStep(steps[i].SkipIf, iterCtx, bodyStepID, runner)
 		if skipErr != nil {
 			iterCtx.StepFailure = model.StepFailure{Kind: model.FailureStep}
 			RecordPreStartFailure(iterCtx, &steps[i], audit.BuildPrefix(nestingToAudit(iterCtx), bodyStepID), skipErr)

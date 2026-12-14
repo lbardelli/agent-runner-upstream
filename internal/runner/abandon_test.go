@@ -283,6 +283,53 @@ func TestAbandonUndoesCloseWhenStateCannotBeMarked(t *testing.T) {
 	}
 }
 
+// When run-metrics.json cannot be published, the cancel does not report
+// success: the abandoning session was never recorded closed there.
+func TestAbandonReportsUnpublishedMetrics(t *testing.T) {
+	var handle *RunHandle
+	runner := &hookRunner{onShell: func(string) {
+		handle.RequestAbandon()
+		// A directory in the artifact's place makes every publication fail.
+		metricsPath := filepath.Join(handle.SessionDir, metrics.FileName)
+		if err := os.RemoveAll(metricsPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(metricsPath, "blocked"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	handle = prepareAbandonRun(t, runner, nil, "only")
+	if result := ExecuteFromHandle(handle, nil); result != ResultAbandoned {
+		t.Fatalf("ExecuteFromHandle() = %q, want abandoned", result)
+	}
+	err := handle.AbandonErr()
+	if !errors.Is(err, ErrMetricsNotRecorded) || errors.Is(err, ErrRunEndNotRecorded) {
+		t.Fatalf("AbandonErr() = %v, want only ErrMetricsNotRecorded", err)
+	}
+	if state := readRunState(t, handle.SessionDir); !state.Abandoned {
+		t.Fatal("state not abandoned: the run itself is abandoned")
+	}
+	if ends := topLevelRunEnds(t, handle.SessionDir); len(ends) != 1 || ends[0]["outcome"] != "abandoned" {
+		t.Fatalf("top-level run_end events = %v, want one abandoned", ends)
+	}
+}
+
+// A run whose state cannot be read gives the repair no way to tell whether it
+// was abandoned: it reports that and changes nothing.
+func TestRepairReportsUnreadableStateAsUnknown(t *testing.T) {
+	sessionDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(sessionDir, "state.json"), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repaired, err := repairUnderClose(t, sessionDir)
+	if repaired || !errors.Is(err, ErrAbandonUnknown) {
+		t.Fatalf("repair = %v, %v, want ErrAbandonUnknown without a repair", repaired, err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionDir, "audit.log")); !os.IsNotExist(err) {
+		t.Fatalf("audit.log stat = %v, want none written", err)
+	}
+}
+
 // repairUnderClose runs RepairAbandonedRunEnd under the run lock, as
 // `agent-runner close` does.
 func repairUnderClose(t *testing.T, sessionDir string) (repaired bool, err error) {

@@ -42,7 +42,7 @@ any other run.
 Pressing `x` in the live run view, and confirming, cancels the run you are
 watching. Agent Runner stops the active step, including any running agent,
 shell command or script and their child processes (SIGTERM, then SIGKILL after
-the termination grace), and starts no later step. It then closes the run under
+the termination grace), and starts no later step or `skip_if` shell condition. It then closes the run under
 its own lock, sets `abandoned: true` and `abandonedExecutionSessionId` (the
 execution that canceled it) in `state.json`, appends a top-level
 `run_end` with `outcome: "abandoned"` to `audit.log`, and returns to the run
@@ -50,9 +50,10 @@ list, where the run is shown as abandoned. A run that had already begun
 recording its own outcome when you confirmed keeps that outcome. If the run
 cannot be closed or marked abandoned, nothing is recorded and the run stays
 resumable, unless it was already closed. If that execution's abandoned
-`run_end` cannot be written to `audit.log`, the run is still
-abandoned, Agent Runner exits with an error instead of returning to the list,
-and `agent-runner close <run-id>` adds the missing `run_end`.
+`run_end` cannot be written to `audit.log`, or `run-metrics.json` cannot record
+the session closed, the run is still abandoned, but Agent Runner exits with an
+error instead of returning to the list. For a missing `run_end` it prints
+`agent-runner close <session-dir>`, which adds it.
 
 `agent-runner close <run-id>` is the supported way to close a run that is not
 running. A tool that cannot run the command may create the marker directly:

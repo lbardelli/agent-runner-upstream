@@ -48,6 +48,7 @@ import (
 	"github.com/codagent/agent-runner/internal/runs"
 	"github.com/codagent/agent-runner/internal/runview"
 	"github.com/codagent/agent-runner/internal/stateio"
+	"github.com/codagent/agent-runner/internal/textfmt"
 	"github.com/codagent/agent-runner/internal/themeprompt"
 	"github.com/codagent/agent-runner/internal/tuistyle"
 	"github.com/codagent/agent-runner/internal/usersettings"
@@ -483,7 +484,7 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "  --until <step-id>\n\tStop after the named top-level step\n")
 		fmt.Fprintf(os.Stderr, "  -v, -version\n\tPrint version and exit\n")
 		fmt.Fprintf(os.Stderr, "\nCommands:\n")
-		fmt.Fprintf(os.Stderr, "  close <run-id>\n\tClose an interrupted run so that --resume refuses it\n")
+		fmt.Fprintf(os.Stderr, "  close <run-id | session-dir>\n\tClose an interrupted run so that --resume refuses it\n")
 	}
 
 	// --profile is extracted from the full argv before flag parsing so a single
@@ -1422,15 +1423,26 @@ type abandonableRun interface {
 // run is stopped and marked abandoned, then the app returns to the run list.
 func cancelLiveRun(run abandonableRun, coord liveRunCanceler, resultCh <-chan runner.WorkflowResult, sessionDir, originCwd string) liveTUIResult {
 	if err := abandonLiveRun(run, coord, resultCh, liveRunQuitCleanupTimeout, os.Stderr); err != nil {
-		runID := filepath.Base(sessionDir)
-		if errors.Is(err, runner.ErrRunEndNotRecorded) {
-			fmt.Fprintf(os.Stderr, "agent-runner: run %s was abandoned, but its audit log is incomplete: %v\nAdd the missing run_end with: agent-runner close %s\n", runID, err, runID)
-		} else {
-			fmt.Fprintf(os.Stderr, "agent-runner: cannot mark run %s abandoned: %v\n", runID, err)
-		}
+		reportAbandonFailure(os.Stderr, err, sessionDir)
 		return liveTUIResult{exitCode: 1, sessionDir: sessionDir}
 	}
 	return liveTUIResult{exitCode: execRunnerResume("", originCwd), sessionDir: sessionDir}
+}
+
+// reportAbandonFailure explains why a cancel could not be fully recorded. A
+// missing run_end comes with the close command that adds it, naming the
+// run's session directory so it works for a run started with --session-dir
+// and from any working directory.
+func reportAbandonFailure(w io.Writer, err error, sessionDir string) {
+	runID := filepath.Base(sessionDir)
+	switch {
+	case errors.Is(err, runner.ErrRunEndNotRecorded):
+		_, _ = fmt.Fprintf(w, "agent-runner: run %s was abandoned, but its audit log is incomplete: %v\nAdd the missing run_end with: agent-runner close %s\n", runID, err, textfmt.ShellQuote(sessionDir))
+	case errors.Is(err, runner.ErrMetricsNotRecorded):
+		_, _ = fmt.Fprintf(w, "agent-runner: run %s was abandoned, but its run metrics are incomplete: %v\n", runID, err)
+	default:
+		_, _ = fmt.Fprintf(w, "agent-runner: cannot mark run %s abandoned: %v\n", runID, err)
+	}
 }
 
 // abandonLiveRun cancels the live run. A run that has already begun

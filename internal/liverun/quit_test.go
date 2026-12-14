@@ -168,6 +168,10 @@ func assertStopBlocksLaterProcessLaunches(t *testing.T, stop func(*Coordinator))
 			})
 		},
 		"shell": func() { _, _ = runner.RunShell("touch shell.ran", false, workdir) },
+		// A later step's skip_if shell condition, evaluated before its step.
+		"condition": func() {
+			_, _ = runner.(iexec.ConditionRunner).RunCondition("touch '" + filepath.Join(workdir, "condition.ran") + "'")
+		},
 		// A shell command or script whose step passed its hold point just
 		// before the stop: the launch itself must not start the process.
 		"subprocess": func() {
@@ -193,7 +197,7 @@ func assertStopBlocksLaterProcessLaunches(t *testing.T, stop func(*Coordinator))
 		default:
 		}
 	}
-	for _, marker := range []string{"agent.ran", "shell.ran", "subprocess.ran"} {
+	for _, marker := range []string{"agent.ran", "shell.ran", "condition.ran", "subprocess.ran"} {
 		if _, err := os.Stat(filepath.Join(workdir, marker)); err == nil {
 			t.Fatalf("%s exists: a process launched after the stop", marker)
 		}
@@ -230,11 +234,15 @@ func waitParked(t *testing.T, c *Coordinator) {
 	}
 }
 
-// subprocessLaunches runs body as a shell step and as a script step.
+// subprocessLaunches runs body as a shell step, a skip_if shell condition and
+// a script step.
 func subprocessLaunches(t *testing.T) map[string]func(runner iexec.ProcessRunner, workdir, body string) {
 	return map[string]func(runner iexec.ProcessRunner, workdir, body string){
 		"shell": func(runner iexec.ProcessRunner, workdir, body string) {
 			_, _ = runner.RunShell(body, false, workdir)
+		},
+		"condition": func(runner iexec.ProcessRunner, workdir, body string) {
+			_, _ = runner.(iexec.ConditionRunner).RunCondition("cd '" + workdir + "' || exit 1; " + body)
 		},
 		"script": func(runner iexec.ProcessRunner, workdir, body string) {
 			script := filepath.Join(workdir, "step.sh")

@@ -420,6 +420,25 @@ func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir stri
 	}, nil
 }
 
+// RunCondition runs a skip_if shell condition with its output discarded. Like
+// a shell step, it never starts once the user has quit or canceled the run, a
+// cancel stops it with its process group, and its result never reaches the
+// runner after either.
+func (r *tuiProcessRunner) RunCondition(cmd string) (int, error) {
+	r.coord.holdIfQuitting(false)
+	c := exec.Command("sh", "-c", cmd) // #nosec G204 -- skip_if command comes from workflow YAML
+	err := r.coord.runSubprocess(c)
+	r.coord.holdIfQuitting(false)
+	if err == nil {
+		return 0, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), nil
+	}
+	return -1, err
+}
+
 // RunAgent runs an agent CLI process, streaming output to the TUI and persisting
 // raw bytes to output files. Interactive steps bypass this path entirely and
 // hand the user's terminal directly to the agent CLI.
