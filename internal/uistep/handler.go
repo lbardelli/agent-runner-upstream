@@ -268,18 +268,13 @@ func (m *Model) selectedInputs() map[string]string {
 }
 
 func (m *Model) View() string {
-	view, _ := m.render()
+	view, _ := m.Render()
 	return view
 }
 
-// FocusedLine returns the index of the View line that shows the focused
-// option or action, so a scrolling host can keep it on screen.
-func (m *Model) FocusedLine() int {
-	_, line := m.render()
-	return line
-}
-
-func (m *Model) render() (view string, focusedLine int) {
+// Render returns the form text and the index of its line that shows the
+// focused option or button, so a scrolling host can keep it on screen.
+func (m *Model) Render() (view string, focusedLine int) {
 	var b strings.Builder
 	contentWidth := m.width
 	if contentWidth <= 0 {
@@ -315,14 +310,42 @@ func (m *Model) render() (view string, focusedLine int) {
 	for i, action := range m.req.Actions {
 		labels[i] = tuistyle.Sanitize(action.Label)
 	}
-	if _, ok := m.focusedActionIndex(); ok {
-		focusedLine = strings.Count(b.String(), "\n")
-	}
-	b.WriteString(tuistyle.RenderButtonRow(labels, m.focus-len(m.req.Inputs), 0))
-	if len(m.req.Actions) > 0 {
+	focusedAction, actionFocused := m.focusedActionIndex()
+	for _, row := range buttonRows(labels, contentWidth) {
+		focused := -1
+		if actionFocused && focusedAction >= row.first && focusedAction < row.first+len(row.labels) {
+			focused = focusedAction - row.first
+			focusedLine = strings.Count(b.String(), "\n")
+		}
+		b.WriteString(tuistyle.RenderButtonRow(row.labels, focused, 0))
 		b.WriteString("\n")
 	}
 	return b.String(), focusedLine
+}
+
+type buttonRow struct {
+	first  int
+	labels []string
+}
+
+// buttonRows splits the action buttons into rows that fit width, breaking
+// between buttons so that no button is split across lines. A button wider
+// than width gets a row of its own.
+func buttonRows(labels []string, width int) []buttonRow {
+	var rows []buttonRow
+	rowWidth := 0
+	for i, label := range labels {
+		w := runewidth.StringWidth("[ " + label + " ]")
+		if len(rows) > 0 && rowWidth+2+w <= width {
+			last := &rows[len(rows)-1]
+			last.labels = append(last.labels, label)
+			rowWidth += 2 + w
+			continue
+		}
+		rows = append(rows, buttonRow{first: i, labels: []string{label}})
+		rowWidth = w
+	}
+	return rows
 }
 
 func renderBody(text string, width int) string {

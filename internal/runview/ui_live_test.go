@@ -2,6 +2,7 @@ package runview
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -711,7 +712,7 @@ func TestLiveUIRequestScrollsFocusedControlIntoView(t *testing.T) {
 			Kind:    "single_select",
 			ID:      "cli",
 			Prompt:  "CLI",
-			Options: []string{"claude", "codex"},
+			Options: append(append([]string{"claude"}, fillerOptions(14)...), "codex"),
 		}},
 		Actions: []model.UIAction{
 			{Label: "Continue", Outcome: "continue"},
@@ -720,6 +721,8 @@ func TestLiveUIRequestScrollsFocusedControlIntoView(t *testing.T) {
 	})
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
 	m = updated.(*Model)
+	m.followActive = true
+	m.followTail = true
 
 	steps := []struct {
 		key     tea.KeyMsg
@@ -737,6 +740,11 @@ func TestLiveUIRequestScrollsFocusedControlIntoView(t *testing.T) {
 			t.Fatalf("after %s, focused %q should be on screen with its highlight, got %q", step.key, step.focused, seg)
 		}
 	}
+	// Bringing claude back into view scrolled up, which is not the user
+	// scrolling: the workflow must keep following.
+	if !m.followActive || !m.followTail {
+		t.Fatalf("form focus scrolling changed follow state: active=%v tail=%v", m.followActive, m.followTail)
+	}
 
 	// Scroll the form back to its top, then move focus to the actions again.
 	for i := 0; i < 100; i++ {
@@ -748,6 +756,74 @@ func TestLiveUIRequestScrollsFocusedControlIntoView(t *testing.T) {
 	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
 		t.Fatalf("tab from a scrolled-up form should bring Continue on screen, got %q", seg)
 	}
+}
+
+func TestLiveUIRequestScrollsFocusedButtonOfWrappedRowIntoView(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	actions := make([]model.UIAction, 8)
+	for i := range actions {
+		actions[i] = model.UIAction{Label: fmt.Sprintf("Action %d", i+1), Outcome: fmt.Sprintf("action_%d", i+1)}
+	}
+	m := liveUIFormModel(t, &model.UIStepRequest{StepID: "intro-ui", Title: "Intro", Actions: actions})
+	// A 30-column terminal leaves a 20-column detail pane, and 14 rows leave
+	// a 5-line viewport: the eight buttons cannot share one screen.
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 30, Height: 14})
+	m = updated.(*Model)
+
+	for i := range actions {
+		if i > 0 {
+			updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+			m = updated.(*Model)
+		}
+		label := actions[i].Label
+		if seg := styledSegment(t, m.View(), label); !hasBackground(seg) {
+			t.Fatalf("focused %q should be on screen with its highlight, got %q", label, seg)
+		}
+	}
+	for i := len(actions) - 2; i >= 0; i-- {
+		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+		m = updated.(*Model)
+		label := actions[i].Label
+		if seg := styledSegment(t, m.View(), label); !hasBackground(seg) {
+			t.Fatalf("focused %q should be on screen with its highlight, got %q", label, seg)
+		}
+	}
+}
+
+func TestLiveUIRequestKeepsFocusedControlInViewAfterResize(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Body:   strings.Repeat("A long explanation that fills the pane. ", 12),
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Stop", Outcome: "stop"},
+		},
+	})
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = updated.(*Model)
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("focused Continue should be on screen before the resize, got %q", seg)
+	}
+
+	updated, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 16})
+	m = updated.(*Model)
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("focused Continue should stay on screen after the terminal shrinks, got %q", seg)
+	}
+}
+
+func fillerOptions(n int) []string {
+	options := make([]string, n)
+	for i := range options {
+		options[i] = fmt.Sprintf("option %02d", i+1)
+	}
+	return options
 }
 
 // assertFormFitsPane fails when a form line is wider than the detail pane,

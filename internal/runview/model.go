@@ -874,6 +874,7 @@ func (m *Model) handleWindowSize(msg tea.WindowSizeMsg) {
 	m.sidebarWidth = 0
 	lineCount := m.rebuildDetail()
 	m.clampDetailOffset(lineCount)
+	m.scrollLiveUIFocusIntoView()
 }
 
 func (m *Model) handleOutputChunkMsg(msg liverun.OutputChunkMsg) {
@@ -1550,7 +1551,7 @@ func (m *Model) liveUIDetail(width int) (lines []string, focusStart, focusEnd in
 	// remaining selected-detail width before the document wraps it.
 	bodyWidth := max(1, width-3)
 	m.liveUI.SetWidth(bodyWidth)
-	view := m.liveUI.View()
+	view, focusedLine := m.liveUI.Render()
 	doc := m.selectedDetailDocument(width)
 	for i := range doc.sections {
 		if doc.sections[i].label == currentFormLabel {
@@ -1570,7 +1571,7 @@ func (m *Model) liveUIDetail(width int) (lines []string, focusStart, focusEnd in
 	// Map the focused View line to screen lines: every View line above it
 	// may wrap to several screen lines in the pane.
 	viewLines := strings.Split(view, "\n")
-	focused := min(m.liveUI.FocusedLine(), len(viewLines)-1)
+	focused := min(focusedLine, len(viewLines)-1)
 	focusStart = formLabelLine + 1
 	for _, line := range viewLines[:focused] {
 		focusStart += len(wrappedStyledLines(line, bodyWidth))
@@ -1580,7 +1581,8 @@ func (m *Model) liveUIDetail(width int) (lines []string, focusStart, focusEnd in
 }
 
 // scrollLiveUIFocusIntoView moves the detail viewport by the least amount
-// that shows the form's focused control.
+// that shows the form's focused control. It is not a user scroll, so it
+// leaves the workflow's follow state alone.
 func (m *Model) scrollLiveUIFocusIntoView() {
 	if !m.liveUIVisible() {
 		return
@@ -1590,8 +1592,6 @@ func (m *Model) scrollLiveUIFocusIntoView() {
 	offset := min(m.detailOffset, max(0, len(lines)-height))
 	switch {
 	case start < offset:
-		m.followActive = false
-		m.followTail = false
 		m.detailOffset = start
 	case end >= offset+height:
 		m.detailOffset = min(end-height+1, start)

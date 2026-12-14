@@ -150,6 +150,22 @@ func TestUIModelArrowKeysKeepInputFocusedAndTabFocusesAction(t *testing.T) {
 	}
 }
 
+func TestUIModelWrapsButtonRowBetweenButtons(t *testing.T) {
+	m := newModel(cancelableAdapterRequest())
+	m.SetWidth(20)
+
+	view := tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "[ Continue ]\n[ Cancel ]") {
+		t.Fatalf("a row wider than the form should wrap between buttons, got:\n%s", view)
+	}
+
+	m.SetWidth(80)
+	view = tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "[ Continue ]  [ Cancel ]") {
+		t.Fatalf("a row that fits should stay on one line, got:\n%s", view)
+	}
+}
+
 func TestUIModelLeftRightMoveFocusedInputSelection(t *testing.T) {
 	m := newModel(cancelableAdapterRequest())
 
