@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,9 +156,10 @@ func TestExecRunnerResume_EmptyRunIDOmitExtraArg(t *testing.T) {
 		return "/tmp/agent-runner", nil
 	}
 
-	var gotArgs []string
+	var gotArgs, gotEnv []string
 	execProcess = func(path string, args []string, env []string) error {
 		gotArgs = append([]string(nil), args...)
+		gotEnv = append([]string(nil), env...)
 		return nil
 	}
 
@@ -169,6 +171,25 @@ func TestExecRunnerResume_EmptyRunIDOmitExtraArg(t *testing.T) {
 	wantArgs := []string{filepath.Base("/tmp/agent-runner"), "--resume"}
 	if diff := cmp.Diff(wantArgs, gotArgs); diff != "" {
 		t.Fatalf("exec args mismatch (-want +got):\n%s", diff)
+	}
+	// Returning an active TUI session to the run list must not reopen
+	// first-run setup.
+	if !envContains(gotEnv, returnToRunListEnv+"=1") {
+		t.Fatalf("exec env missing %s=1", returnToRunListEnv)
+	}
+}
+
+func TestTakeReturnToRunListConsumesMarker(t *testing.T) {
+	t.Setenv(returnToRunListEnv, "")
+	if takeReturnToRunList() {
+		t.Fatal("takeReturnToRunList() = true without the marker")
+	}
+	t.Setenv(returnToRunListEnv, "1")
+	if !takeReturnToRunList() {
+		t.Fatal("takeReturnToRunList() = false with the marker set")
+	}
+	if _, set := os.LookupEnv(returnToRunListEnv); set {
+		t.Fatal("the marker stayed set for processes the run list starts")
 	}
 }
 
@@ -1372,62 +1393,115 @@ func TestStopLiveRunForQuitReportsStoppedAgent(t *testing.T) {
 	}
 }
 
-func TestAbandonLiveRunStopsAndMarksRunUnlessItFinished(t *testing.T) {
+// fakeAbandonableRun stands in for *runner.RunHandle: refuse models a run
+// that already began recording its own outcome.
+type fakeAbandonableRun struct {
+	refuse    bool
+	err       error
+	requested bool
+	records   int
+	abandoned chan struct{}
+}
+
+func newFakeAbandonableRun() *fakeAbandonableRun {
+	return &fakeAbandonableRun{abandoned: make(chan struct{})}
+}
+
+func (f *fakeAbandonableRun) RequestAbandon() bool {
+	f.requested = true
+	return !f.refuse
+}
+
+func (f *fakeAbandonableRun) RecordAbandoned() {
+	f.records++
+	close(f.abandoned)
+}
+
+func (f *fakeAbandonableRun) Abandoned() <-chan struct{} { return f.abandoned }
+func (f *fakeAbandonableRun) AbandonErr() error          { return f.err }
+
+// fakeCanceler stands in for the coordinator; parks reports whether the
+// runner reaches a hold point, which runs the park hook.
+type fakeCanceler struct {
+	result  liverun.QuitResult
+	parks   bool
+	calls   int
+	timeout time.Duration
+}
+
+func (f *fakeCanceler) StopForCancel(timeout time.Duration, onPark func()) liverun.QuitResult {
+	f.calls++
+	f.timeout = timeout
+	if f.parks {
+		onPark()
+	}
+	return f.result
+}
+
+func TestAbandonLiveRunRecordsAbandonedOutcomeWhereRunnerParks(t *testing.T) {
+	recordErr := errors.New("disk full")
 	cases := []struct {
-		name          string
-		finished      bool
-		stop          liverun.QuitResult
-		wantAbandoned bool
-		wantStderr    string
+		name       string
+		stop       liverun.QuitResult
+		recordErr  error
+		wantErr    error
+		wantStderr string
 	}{
-		{name: "running", stop: liverun.QuitResult{Canceled: 1}, wantAbandoned: true},
+		{name: "stopped", stop: liverun.QuitResult{Canceled: 1}},
 		{
-			name:          "agent outlived the stop",
-			stop:          liverun.QuitResult{Canceled: 1, TimedOut: true},
-			wantAbandoned: true,
-			wantStderr:    "agent-runner: the active agent step did not shut down within 2s and may still be running.\n",
+			name:       "step outlived the stop",
+			stop:       liverun.QuitResult{Canceled: 1, TimedOut: true},
+			wantStderr: "agent-runner: the active step did not shut down within 2s and may still be running.\n",
 		},
-		{name: "finished first", finished: true},
+		{name: "record failed", stop: liverun.QuitResult{Canceled: 1}, recordErr: recordErr, wantErr: recordErr},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sessionDir := t.TempDir()
-			state := model.RunState{WorkflowName: "work", CurrentStep: model.CurrentStep{Nested: &model.NestedStepState{StepID: "build"}}}
-			if err := stateio.WriteState(&state, sessionDir); err != nil {
-				t.Fatal(err)
-			}
-			if pid, err := runlock.Acquire(sessionDir); err != nil || pid != 0 {
-				t.Fatalf("Acquire: pid=%d err=%v", pid, err)
-			}
-			t.Cleanup(func() { runlock.Delete(sessionDir) })
-			resultCh := make(chan runner.WorkflowResult, 1)
-			if tc.finished {
-				resultCh <- runner.ResultSuccess
-			}
-			stopper := &fakeQuitStopper{result: tc.stop}
+			run := newFakeAbandonableRun()
+			run.err = tc.recordErr
+			canceler := &fakeCanceler{result: tc.stop, parks: true}
 			var stderr bytes.Buffer
 
-			if err := abandonLiveRun(stopper, resultCh, sessionDir, 2*time.Second, &stderr); err != nil {
-				t.Fatalf("abandonLiveRun() error = %v", err)
-			}
+			err := abandonLiveRun(run, canceler, make(chan runner.WorkflowResult), 2*time.Second, &stderr)
 
-			if stopper.calls != 1 {
-				t.Fatalf("StopForQuit calls = %d, want 1", stopper.calls)
+			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Fatalf("abandonLiveRun() error = %v, want %v", err, tc.wantErr)
 			}
-			got, err := stateio.ReadState(filepath.Join(sessionDir, "state.json"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			closed, err := runlock.IsClosed(sessionDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got.Abandoned != tc.wantAbandoned || closed != tc.wantAbandoned {
-				t.Fatalf("abandoned=%v closed=%v, want both %v", got.Abandoned, closed, tc.wantAbandoned)
+			if canceler.calls != 1 || canceler.timeout != 2*time.Second || run.records != 1 {
+				t.Fatalf("StopForCancel calls=%d timeout=%s, records=%d; want one stop and one record", canceler.calls, canceler.timeout, run.records)
 			}
 			if diff := cmp.Diff(tc.wantStderr, stderr.String()); diff != "" {
 				t.Fatalf("stderr mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestAbandonLiveRunKeepsOutcomeOfRunThatBeganFinishing(t *testing.T) {
+	run := newFakeAbandonableRun()
+	run.refuse = true
+	canceler := &fakeCanceler{parks: true}
+	resultCh := make(chan runner.WorkflowResult, 1)
+	resultCh <- runner.ResultSuccess
+
+	if err := abandonLiveRun(run, canceler, resultCh, 2*time.Second, &bytes.Buffer{}); err != nil {
+		t.Fatalf("abandonLiveRun() error = %v", err)
+	}
+	if canceler.calls != 0 || run.records != 0 {
+		t.Fatalf("StopForCancel calls=%d records=%d, want the finishing run left alone", canceler.calls, run.records)
+	}
+	if len(resultCh) != 0 {
+		t.Fatal("abandonLiveRun returned before the run finished recording its outcome")
+	}
+}
+
+func TestAbandonLiveRunReportsRunnerThatNeverStops(t *testing.T) {
+	run := newFakeAbandonableRun()
+	canceler := &fakeCanceler{}
+
+	err := abandonLiveRun(run, canceler, make(chan runner.WorkflowResult), 50*time.Millisecond, &bytes.Buffer{})
+
+	if err == nil || !strings.Contains(err.Error(), "did not stop") {
+		t.Fatalf("abandonLiveRun() error = %v, want the unstopped run reported", err)
 	}
 }

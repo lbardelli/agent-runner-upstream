@@ -134,6 +134,7 @@ type PostFinalizationHook func(PostFinalizationSummary) error
 type RunHandle struct {
 	rs         *runState
 	startIndex int
+	gate       outcomeGate
 
 	// SessionDir is the run's session directory (e.g. ~/.agent-runner/projects/.../runs/<id>).
 	SessionDir string
@@ -1134,6 +1135,12 @@ func ExecuteFromHandle(h *RunHandle, opts *Options) WorkflowResult {
 		}
 	}
 	result := executeSteps(h.rs, h.startIndex)
+	if !h.gate.claimFinish() {
+		// The user canceled the run before it finished: it ends abandoned
+		// whatever its steps did.
+		h.RecordAbandoned()
+		return ResultAbandoned
+	}
 	finalizeRun(h.rs, result)
 	return result
 }

@@ -40,10 +40,13 @@ for reference. Status, inspection, audit, and retention treat a closed run like
 any other run.
 
 Pressing `x` in the live run view, and confirming, cancels the run you are
-watching. Agent Runner stops it as a confirmed quit does, then closes it under
+watching. Agent Runner stops the active step, including any running agent,
+shell command or script and their child processes (SIGTERM, then SIGKILL after
+the termination grace), and starts no later step. It then closes the run under
 its own lock, sets `abandoned: true` in `state.json`, appends a top-level
 `run_end` with `outcome: "abandoned"` to `audit.log`, and returns to the run
-list, where the run is shown as abandoned.
+list, where the run is shown as abandoned. A run that had already begun
+recording its own outcome when you confirmed keeps that outcome.
 
 `agent-runner close <run-id>` is the supported way to close a run that is not
 running. A tool that cannot run the command may create the marker directly:

@@ -795,21 +795,14 @@ func (m *Model) quitConfirmLines() []string {
 	}
 }
 
-// cancelConfirmLines explains what confirming cancel does: the run is marked
-// abandoned and can no longer be resumed, and the active step is stopped as a
-// confirmed quit stops it.
+// cancelConfirmLines explains what confirming cancel does: the active step
+// is stopped, whatever process it runs, and the run is marked abandoned and
+// can no longer be resumed.
 func (m *Model) cancelConfirmLines() []string {
-	if m.activeAgents > 0 {
-		return []string{
-			"The workflow is still running. Canceling will stop the active agent step",
-			"and mark the run abandoned; it cannot be resumed. You return to the run",
-			"list afterwards.",
-		}
-	}
 	return []string{
-		"The workflow is still running. Canceling marks the run abandoned; it",
-		"cannot be resumed. No later step starts, but any active subprocess is not",
-		"stopped and keeps running in the background. You return to the run list.",
+		"The workflow is still running. Canceling stops the active step, including",
+		"any agent, command or script it is running, and marks the run abandoned;",
+		"it cannot be resumed. You return to the run list afterwards.",
 	}
 }
 
@@ -851,7 +844,9 @@ func (m *Model) renderLegend() string {
 	b.WriteString("  ~  estimated API-equivalent cost\n")
 	b.WriteString("  t  follow selected response\n")
 	b.WriteString("  l  jump to active step and resume auto-follow\n")
-	b.WriteString("  x  cancel the run and mark it abandoned\n")
+	if m.canCancelRun() {
+		b.WriteString("  x  cancel the run and mark it abandoned\n")
+	}
 
 	b.WriteString("\n\n  ")
 	b.WriteString(tuistyle.HelpStyle.Render("press ? or esc to dismiss"))

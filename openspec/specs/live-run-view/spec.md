@@ -301,9 +301,13 @@ When no supervised agent invocation is active, the confirmation prompt SHALL sta
 
 ### Requirement: Cancel during live run
 
-While the workflow is running, pressing `x` in the live run view SHALL prompt the user for confirmation before canceling the run, and the help bar SHALL show `x cancel run`. When a focused UI step form consumes `x`, the form SHALL receive it and the hint SHALL be hidden. Declining SHALL dismiss the prompt and leave the workflow running. The prompt SHALL state that the run is marked abandoned and cannot be resumed, and it SHALL describe the active step as the quit prompt does: an active supervised agent step is stopped; otherwise any active subprocess keeps running in the background.
+While the workflow is running, pressing `x` in the live run view SHALL prompt the user for confirmation before canceling the run, and the help bar SHALL show `x cancel run`. When a focused UI step form consumes `x`, the form SHALL receive it and the hint SHALL be hidden. Declining SHALL dismiss the prompt and leave the workflow running. The prompt SHALL state that the active step is stopped, including any agent, command, or script it is running, and that the run is marked abandoned and cannot be resumed.
 
-Confirming SHALL stop the run as a confirmed quit does: every active supervised agent invocation is canceled and its process group shut down within a bound, the stopped step records no result, and no later step, agent invocation, or subprocess starts. While the runner still holds the run lock, it SHALL then write the closed marker so `--resume` refuses the run, set `abandoned: true` in `state.json`, append a top-level `run_end` event with `outcome: "abandoned"` and `completed: false` to `audit.log`, and release the lock. The app SHALL then return to the run list instead of exiting. A workflow that finishes before the cancel takes effect SHALL keep its own outcome. After the workflow has finished, or outside the live run view, `x` SHALL do nothing and the hint SHALL be hidden.
+The live run view SHALL launch each non-interactive shell command and script in a process group of its own, without the terminal as its stdin. Confirming the cancel SHALL hold the runner so no later step, agent invocation, or subprocess starts, and SHALL stop every active supervised agent invocation and every active shell command or script process group: SIGTERM, then SIGKILL after the termination grace, within a bound. If that cleanup does not finish within the bound, the app SHALL report that the active step may still be running. The stopped step records no result.
+
+The runner SHALL record exactly one terminal outcome. A run that has already begun recording its own outcome when the cancel is confirmed SHALL keep it, and the app SHALL wait for it before returning to the run list. Otherwise the run ends abandoned, even if its steps finish before the runner is held: while the runner still holds the run lock, and only once it can record nothing else, it SHALL write the closed marker so `--resume` refuses the run, set `abandoned: true` in `state.json`, emit a top-level `run_end` event with `outcome: "abandoned"` and `completed: false` through the run's audit and metrics pipeline, so it carries the execution session identity and closes the session in `run-metrics.json`, and release the lock. The app SHALL then return to the run list, without first-run setup, instead of exiting. After the workflow has finished, or outside the live run view, `x` SHALL do nothing and the hint and legend entry SHALL be hidden.
+
+A confirmed quit is unchanged by this requirement: it stops only supervised agent invocations and leaves a shell command or script running.
 
 The run list SHALL show an abandoned run as abandoned, not as an inactive run that can be resumed, and the run view SHALL show its status as `abandoned` without a resume action.
 
@@ -314,6 +318,14 @@ The run list SHALL show an abandoned run as abandoned, not as an inactive run th
 #### Scenario: Confirmed cancel abandons the run and returns to the run list
 - **WHEN** the user confirms the cancel while a supervised agent invocation is active
 - **THEN** the invocation is stopped, the run is closed, `state.json` records `abandoned: true`, `audit.log` ends with a top-level `run_end` whose outcome is `abandoned`, and the run list opens
+
+#### Scenario: Confirmed cancel stops a running script and its child
+- **WHEN** the user confirms the cancel while a script step with a child process is running
+- **THEN** the script and its child are stopped, no later step runs, the run is recorded as abandoned, and the run list opens
+
+#### Scenario: Run finishing while the cancel is confirmed
+- **WHEN** the runner has begun recording the run's own outcome when the user confirms the cancel
+- **THEN** the run keeps that outcome, with a single top-level `run_end`, and the run list opens
 
 #### Scenario: Cancel declined keeps running
 - **WHEN** the user declines the cancel

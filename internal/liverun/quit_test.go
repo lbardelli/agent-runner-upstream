@@ -14,6 +14,7 @@ import (
 	"time"
 
 	iexec "github.com/codagent/agent-runner/internal/exec"
+	"github.com/codagent/agent-runner/internal/model"
 )
 
 // releaseHalt unparks goroutines held by a quitting coordinator so tests do
@@ -175,17 +176,24 @@ func TestStopForQuitBlocksLaterProcessLaunches(t *testing.T) {
 	}
 }
 
-// A shell command or script running when the user quits keeps running, but
-// when it finishes its result must never reach the runner: recording it would
-// overwrite the state left at the quit, such as a canceled run's abandoned
-// mark.
-func TestSubprocessFinishingAfterQuitNeverReportsBack(t *testing.T) {
-	body := `echo $$ > step.pid; sleep 0.2; echo done > step.done`
-	launches := map[string]func(runner iexec.ProcessRunner, workdir string){
-		"shell": func(runner iexec.ProcessRunner, workdir string) {
+// waitParked waits until a goroutine has parked on the coordinator. The
+// timeout only bounds a failing test.
+func waitParked(t *testing.T, c *Coordinator) {
+	t.Helper()
+	select {
+	case <-c.parked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the runner never parked")
+	}
+}
+
+// subprocessLaunches runs body as a shell step and as a script step.
+func subprocessLaunches(t *testing.T) map[string]func(runner iexec.ProcessRunner, workdir, body string) {
+	return map[string]func(runner iexec.ProcessRunner, workdir, body string){
+		"shell": func(runner iexec.ProcessRunner, workdir, body string) {
 			_, _ = runner.RunShell(body, false, workdir)
 		},
-		"script": func(runner iexec.ProcessRunner, workdir string) {
+		"script": func(runner iexec.ProcessRunner, workdir, body string) {
 			script := filepath.Join(workdir, "step.sh")
 			if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
 				t.Error(err)
@@ -194,7 +202,14 @@ func TestSubprocessFinishingAfterQuitNeverReportsBack(t *testing.T) {
 			_, _ = runner.RunScript(script, nil, false, workdir)
 		},
 	}
-	for name, launch := range launches {
+}
+
+// A shell command or script running when the user quits keeps running, but
+// when it finishes its result must never reach the runner: recording it would
+// overwrite the state left at the quit.
+func TestSubprocessFinishingAfterQuitNeverReportsBack(t *testing.T) {
+	body := `echo $$ > step.pid; while [ ! -e release ]; do sleep 0.01; done; echo done > step.done`
+	for name, launch := range subprocessLaunches(t) {
 		t.Run(name, func(t *testing.T) {
 			coord := NewCoordinator(&mockProgram{}, "")
 			releaseHalt(t, coord)
@@ -204,30 +219,96 @@ func TestSubprocessFinishingAfterQuitNeverReportsBack(t *testing.T) {
 			returned := make(chan struct{})
 			go func() {
 				defer close(returned)
-				launch(runner, workdir)
+				launch(runner, workdir, body)
 			}()
 			readPID(t, filepath.Join(workdir, "step.pid"))
 			coord.StopForQuit(time.Second)
-
-			waitDone := func() {
-				deadline := time.Now().Add(2 * time.Second)
-				for {
-					if data, err := os.ReadFile(filepath.Join(workdir, "step.done")); err == nil && len(data) > 0 {
-						return
-					}
-					if time.Now().After(deadline) {
-						t.Fatalf("%s step did not keep running to completion after quit", name)
-					}
-					time.Sleep(10 * time.Millisecond)
-				}
+			// The step can finish only now, after the quit.
+			if err := os.WriteFile(filepath.Join(workdir, "release"), nil, 0o600); err != nil {
+				t.Fatal(err)
 			}
-			waitDone()
+
+			waitParked(t, coord)
+			if data, err := os.ReadFile(filepath.Join(workdir, "step.done")); err != nil || len(data) == 0 {
+				t.Fatalf("%s step did not keep running to completion after quit: %v", name, err)
+			}
 			select {
 			case <-returned:
 				t.Fatalf("%s step returned its result after quit", name)
-			case <-time.After(200 * time.Millisecond):
+			default:
 			}
 		})
+	}
+}
+
+// Canceling the run stops a running shell command or script together with
+// its descendants, including one that ignores SIGTERM, and the step never
+// reports back: the runner parks, running the cancel's hook once.
+func TestStopForCancelStopsSubprocessGroup(t *testing.T) {
+	body := `sh -c 'trap "" TERM; echo $$ > child.pid; while :; do sleep 1; done' & echo $$ > step.pid; wait`
+	for name, launch := range subprocessLaunches(t) {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			coord := NewCoordinator(&mockProgram{}, "")
+			releaseHalt(t, coord)
+			runner := coord.TUIProcessRunner(unusedRunner{})
+			workdir := t.TempDir()
+
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				launch(runner, workdir, body)
+			}()
+			stepPID := readPID(t, filepath.Join(workdir, "step.pid"))
+			childPID := readPID(t, filepath.Join(workdir, "child.pid"))
+			t.Cleanup(func() { _ = syscall.Kill(-stepPID, syscall.SIGKILL) })
+
+			parks := 0
+			result := coord.StopForCancel(10*time.Second, func() { parks++ })
+
+			if result.Canceled != 1 || result.TimedOut {
+				t.Fatalf("StopForCancel() = %+v, want one stopped subprocess without timeout", result)
+			}
+			for _, pid := range []int{stepPID, childPID} {
+				if !processGone(pid) {
+					t.Fatalf("%s process %d survived the cancel", name, pid)
+				}
+			}
+			waitParked(t, coord)
+			if parks != 1 {
+				t.Fatalf("park hook ran %d times, want once", parks)
+			}
+			select {
+			case <-returned:
+				t.Fatalf("canceled %s step returned its result to the runner", name)
+			default:
+			}
+		})
+	}
+}
+
+// A runner waiting for a UI step reply parks on cancel instead of waiting
+// for a TUI that has exited.
+func TestUIStepWaitingForReplyParksOnCancel(t *testing.T) {
+	coord := NewCoordinator(&mockProgram{}, "")
+	releaseHalt(t, coord)
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		_, _ = coord.HandleUIStep(&model.UIStepRequest{})
+	}()
+
+	parks := 0
+	coord.StopForCancel(time.Second, func() { parks++ })
+
+	waitParked(t, coord)
+	if parks != 1 {
+		t.Fatalf("park hook ran %d times, want once", parks)
+	}
+	select {
+	case <-returned:
+		t.Fatal("the UI step returned to the runner after the cancel")
+	default:
 	}
 }
 

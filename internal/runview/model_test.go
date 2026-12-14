@@ -2437,6 +2437,9 @@ func TestModel_LiveRun_CancelHintAndConfirmation(t *testing.T) {
 	if !strings.Contains(strings.Join(m.helpBarParts(), "   "), "x cancel run") {
 		t.Fatalf("live run help bar missing cancel hint: %q", m.helpBarParts())
 	}
+	if !strings.Contains(m.renderLegend(), "cancel the run") {
+		t.Fatal("live run legend missing the cancel entry")
+	}
 
 	m, cmd := pressRune(m, "x")
 	if cmd != nil {
@@ -2453,26 +2456,17 @@ func TestModel_LiveRun_CancelHintAndConfirmation(t *testing.T) {
 	}
 }
 
+// Cancel stops the active step whatever it runs, so the prompt says so with
+// or without an active agent and never promises a subprocess keeps running.
 func TestModel_LiveRun_CancelConfirmDescribesActiveStep(t *testing.T) {
-	cases := []struct {
-		name    string
-		agents  int
-		want    string
-		notWant string
-	}{
-		{name: "supervised agent", agents: 1, want: "stop the active agent step", notWant: "keeps running"},
-		{name: "other subprocess", agents: 0, want: "keeps running in the background", notWant: "stop the active agent step"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			m := newLiveModel()
-			m.Update(liverun.ActiveAgentsMsg{Count: tc.agents})
-			m, _ = pressRune(m, "x")
-			v := m.View()
-			if !containsString(v, tc.want) || containsString(v, tc.notWant) {
-				t.Fatalf("cancel confirm view = %q, want %q and not %q", v, tc.want, tc.notWant)
-			}
-		})
+	for _, agents := range []int{0, 1} {
+		m := newLiveModel()
+		m.Update(liverun.ActiveAgentsMsg{Count: agents})
+		m, _ = pressRune(m, "x")
+		v := m.View()
+		if !containsString(v, "stops the active step") || !containsString(v, "command or script") || containsString(v, "keeps running") {
+			t.Fatalf("cancel confirm view with %d agents = %q, want the active step and any command or script stopped", agents, v)
+		}
 	}
 }
 
@@ -2538,6 +2532,9 @@ func TestModel_LiveRun_CancelUnavailableOnceRunFinishes(t *testing.T) {
 	if strings.Contains(strings.Join(m.helpBarParts(), "   "), "x cancel run") {
 		t.Fatalf("finished run help bar still offers cancel: %q", m.helpBarParts())
 	}
+	if strings.Contains(m.renderLegend(), "cancel the run") {
+		t.Fatal("finished run legend still offers cancel")
+	}
 }
 
 func TestModel_CancelUnavailableOutsideLiveRun(t *testing.T) {
@@ -2551,6 +2548,9 @@ func TestModel_CancelUnavailableOutsideLiveRun(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(m.helpBarParts(), "   "), "x cancel run") {
 		t.Fatalf("inspected run help bar offers cancel: %q", m.helpBarParts())
+	}
+	if strings.Contains(m.renderLegend(), "cancel the run") {
+		t.Fatal("inspected run legend offers cancel")
 	}
 }
 

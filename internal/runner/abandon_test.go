@@ -7,107 +7,240 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/codagent/agent-runner/internal/exec"
+	"github.com/codagent/agent-runner/internal/metrics"
 	"github.com/codagent/agent-runner/internal/model"
 	"github.com/codagent/agent-runner/internal/runlock"
 	"github.com/codagent/agent-runner/internal/stateio"
 )
 
-func writeAbandonFixture(t *testing.T) (sessionDir, firstAuditLine string) {
-	t.Helper()
-	sessionDir = t.TempDir()
-	state := model.RunState{
-		WorkflowFile: filepath.Join(t.TempDir(), "missing.yaml"),
-		WorkflowName: "work",
-		CurrentStep:  model.CurrentStep{Nested: &model.NestedStepState{StepID: "step"}},
-	}
-	if err := stateio.WriteState(&state, sessionDir); err != nil {
-		t.Fatal(err)
-	}
-	firstAuditLine = `2026-12-14T10:00:00Z run_start {"workflow_name":"work"}`
-	if err := os.WriteFile(filepath.Join(sessionDir, "audit.log"), []byte(firstAuditLine+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return sessionDir, firstAuditLine
+// hookRunner runs shell steps through onShell, recording each command.
+type hookRunner struct {
+	mockRunner
+	onShell func(cmd string)
 }
 
-func readAuditLines(t *testing.T, sessionDir string) []string {
+func (r *hookRunner) RunShell(cmd string, capture bool, workdir string) (exec.ProcessResult, error) {
+	if r.onShell != nil {
+		r.onShell(cmd)
+	}
+	return r.mockRunner.RunShell(cmd, capture, workdir)
+}
+
+func prepareAbandonRun(t *testing.T, runner exec.ProcessRunner, hook PostFinalizationHook, commands ...string) *RunHandle {
+	t.Helper()
+	steps := make([]model.Step, 0, len(commands))
+	for i, cmd := range commands {
+		steps = append(steps, shellStep("s"+string(rune('1'+i)), cmd))
+	}
+	handle, err := PrepareRun(&model.Workflow{Name: "cancel", Steps: steps}, nil, &Options{
+		SessionDir:           t.TempDir(),
+		ProcessRunner:        runner,
+		GlobExpander:         &mockGlob{},
+		Log:                  &DiscardLogger{},
+		PostFinalizationHook: hook,
+	})
+	if err != nil {
+		t.Fatalf("PrepareRun: %v", err)
+	}
+	return handle
+}
+
+// topLevelRunEnds returns the data of every top-level run_end in audit.log.
+func topLevelRunEnds(t *testing.T, sessionDir string) []map[string]any {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(sessionDir, "audit.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return strings.Split(strings.TrimSpace(string(data)), "\n")
+	var ends []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		fields := strings.SplitN(line, " ", 3)
+		if len(fields) != 3 || fields[1] != "run_end" {
+			continue
+		}
+		var event map[string]any
+		if err := json.Unmarshal([]byte(fields[2]), &event); err != nil {
+			t.Fatalf("run_end data %q: %v", fields[2], err)
+		}
+		ends = append(ends, event)
+	}
+	return ends
 }
 
-func TestAbandonRunMarksStateAuditAndClosesRun(t *testing.T) {
-	sessionDir, firstAuditLine := writeAbandonFixture(t)
-	if pid, err := runlock.Acquire(sessionDir); err != nil || pid != 0 {
-		t.Fatalf("Acquire: pid=%d err=%v", pid, err)
-	}
-	t.Cleanup(func() { runlock.Delete(sessionDir) })
-
-	if err := AbandonRun(sessionDir); err != nil {
-		t.Fatalf("AbandonRun() error = %v", err)
-	}
-
-	statePath := filepath.Join(sessionDir, "state.json")
-	state, err := stateio.ReadState(statePath)
+func readRunState(t *testing.T, sessionDir string) model.RunState {
+	t.Helper()
+	state, err := stateio.ReadState(filepath.Join(sessionDir, "state.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	return state
+}
+
+// assertAbandoned checks the single abandoned outcome: closed run, abandoned
+// state, one top-level run_end emitted through the execution pipeline, a
+// closed metrics session, and a released lock.
+func assertAbandoned(t *testing.T, sessionDir string) {
+	t.Helper()
+	state := readRunState(t, sessionDir)
 	if !state.Abandoned || state.Completed {
 		t.Fatalf("state abandoned=%v completed=%v, want abandoned and not completed", state.Abandoned, state.Completed)
 	}
-	if state.CurrentStep.Nested == nil || state.CurrentStep.Nested.StepID != "step" {
-		t.Fatalf("AbandonRun lost the recorded current step: %+v", state.CurrentStep)
+	ends := topLevelRunEnds(t, sessionDir)
+	if len(ends) != 1 {
+		t.Fatalf("top-level run_end events = %v, want exactly one", ends)
 	}
-
-	lines := readAuditLines(t, sessionDir)
-	if len(lines) != 2 || lines[0] != firstAuditLine {
-		t.Fatalf("audit.log lines = %q, want the original event followed by run_end", lines)
+	if ends[0]["outcome"] != "abandoned" || ends[0]["completed"] != false {
+		t.Fatalf("run_end = %v, want outcome abandoned and completed false", ends[0])
 	}
-	fields := strings.SplitN(lines[1], " ", 3)
-	if len(fields) != 3 || fields[1] != "run_end" {
-		t.Fatalf("last audit line = %q, want a top-level run_end", lines[1])
+	if id, _ := ends[0]["execution_session_id"].(string); id == "" {
+		t.Fatalf("run_end = %v, want the execution session identity", ends[0])
 	}
-	var data map[string]any
-	if err := json.Unmarshal([]byte(fields[2]), &data); err != nil {
-		t.Fatalf("run_end data %q: %v", fields[2], err)
+	var artifact metrics.Artifact
+	data, err := os.ReadFile(filepath.Join(sessionDir, metrics.FileName))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if data["outcome"] != "abandoned" || data["completed"] != false {
-		t.Fatalf("run_end data = %v, want outcome abandoned and completed false", data)
+	if err := json.Unmarshal(data, &artifact); err != nil {
+		t.Fatal(err)
 	}
-
+	if n := len(artifact.Sessions); n == 0 || artifact.Sessions[n-1].Status != metrics.SessionClosed || artifact.Sessions[n-1].Outcome != "abandoned" {
+		t.Fatalf("run-metrics sessions = %+v, want the last one closed as abandoned", artifact.Sessions)
+	}
 	if closed, err := runlock.IsClosed(sessionDir); err != nil || !closed {
 		t.Fatalf("closed=%v err=%v, want the run closed", closed, err)
 	}
 	if status := runlock.Check(sessionDir); status != runlock.LockNone {
 		t.Fatalf("lock status = %v, want the run lock released", status)
 	}
-	if err := RefuseClosedResume(statePath); !errors.Is(err, ErrRunClosed) {
+	if err := RefuseClosedResume(filepath.Join(sessionDir, "state.json")); !errors.Is(err, ErrRunClosed) {
 		t.Fatalf("RefuseClosedResume() = %v, want ErrRunClosed for an abandoned run", err)
 	}
 }
 
-func TestAbandonRunRefusesRunThisProcessDoesNotHold(t *testing.T) {
-	sessionDir, firstAuditLine := writeAbandonFixture(t)
+// A cancel claimed mid-step is recorded where the runner is held, as the
+// live-run coordinator's park hook does, and no later step runs.
+func TestCanceledRunRecordsOneAbandonedOutcomeWhereRunnerIsHeld(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var handle *RunHandle
+	var commands []string
+	runner := &hookRunner{onShell: func(cmd string) {
+		commands = append(commands, cmd)
+		if cmd != "first" {
+			return
+		}
+		close(started)
+		<-release
+		// Held for good, as the coordinator parks the runner after a cancel.
+		handle.RecordAbandoned()
+		select {}
+	}}
+	handle = prepareAbandonRun(t, runner, nil, "first", "second")
+	go ExecuteFromHandle(handle, nil)
 
-	if err := AbandonRun(sessionDir); err == nil {
-		t.Fatal("AbandonRun() error = nil, want a refusal without the run lock")
+	<-started
+	if !handle.RequestAbandon() {
+		t.Fatal("RequestAbandon() = false for a run still executing its steps")
+	}
+	close(release)
+	select {
+	case <-handle.Abandoned():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the abandoned outcome was never recorded")
+	}
+	if err := handle.AbandonErr(); err != nil {
+		t.Fatalf("AbandonErr() = %v", err)
 	}
 
-	state, err := stateio.ReadState(filepath.Join(sessionDir, "state.json"))
-	if err != nil {
-		t.Fatal(err)
+	assertAbandoned(t, handle.SessionDir)
+	if len(commands) != 1 {
+		t.Fatalf("commands run = %q, want only the canceled step", commands)
 	}
-	if state.Abandoned {
-		t.Fatal("AbandonRun marked state abandoned without the run lock")
+}
+
+// A run canceled just as its last step finishes, before the runner could be
+// held, still ends with the single abandoned outcome.
+func TestRunCanceledBeforeItFinishesEndsAbandoned(t *testing.T) {
+	var handle *RunHandle
+	runner := &hookRunner{onShell: func(string) {
+		if !handle.RequestAbandon() {
+			t.Error("RequestAbandon() = false before the run began recording its outcome")
+		}
+	}}
+	handle = prepareAbandonRun(t, runner, nil, "only")
+
+	if result := ExecuteFromHandle(handle, nil); result != ResultAbandoned {
+		t.Fatalf("ExecuteFromHandle() = %q, want abandoned", result)
 	}
-	if lines := readAuditLines(t, sessionDir); len(lines) != 1 || lines[0] != firstAuditLine {
-		t.Fatalf("audit.log lines = %q, want it unchanged", lines)
+
+	select {
+	case <-handle.Abandoned():
+	default:
+		t.Fatal("Abandoned() not closed after the run returned")
 	}
-	if closed, err := runlock.IsClosed(sessionDir); err != nil || closed {
+	if err := handle.AbandonErr(); err != nil {
+		t.Fatalf("AbandonErr() = %v", err)
+	}
+	assertAbandoned(t, handle.SessionDir)
+}
+
+// A cancel confirmed after the run has written its own run_end, while it
+// still holds the lock, is refused: the run keeps its own single outcome.
+func TestCancelAfterRunBeganRecordingItsOutcomeKeepsIt(t *testing.T) {
+	var handle *RunHandle
+	refused := false
+	hook := func(PostFinalizationSummary) error {
+		refused = !handle.RequestAbandon()
+		handle.RecordAbandoned()
+		return nil
+	}
+	handle = prepareAbandonRun(t, &mockRunner{}, hook, "only")
+
+	if result := ExecuteFromHandle(handle, nil); result != ResultSuccess {
+		t.Fatalf("ExecuteFromHandle() = %q, want success", result)
+	}
+
+	if !refused {
+		t.Fatal("RequestAbandon() = true after the run began recording its own outcome")
+	}
+	state := readRunState(t, handle.SessionDir)
+	if !state.Completed || state.Abandoned {
+		t.Fatalf("state completed=%v abandoned=%v, want the run's own completed outcome", state.Completed, state.Abandoned)
+	}
+	ends := topLevelRunEnds(t, handle.SessionDir)
+	if len(ends) != 1 || ends[0]["outcome"] != string(ResultSuccess) {
+		t.Fatalf("top-level run_end events = %v, want one success", ends)
+	}
+	if closed, err := runlock.IsClosed(handle.SessionDir); err != nil || closed {
+		t.Fatalf("closed=%v err=%v, want the finished run left open", closed, err)
+	}
+}
+
+// When the run cannot be closed, nothing else is recorded and the lock stays
+// held until the process exits, so the run can still be resumed.
+func TestAbandonWritesNothingWhenRunCannotBeClosed(t *testing.T) {
+	var handle *RunHandle
+	runner := &hookRunner{onShell: func(string) {
+		handle.RequestAbandon()
+		runlock.Delete(handle.SessionDir) // this process no longer holds the lock
+		handle.RecordAbandoned()
+	}}
+	handle = prepareAbandonRun(t, runner, nil, "only")
+	ExecuteFromHandle(handle, nil)
+
+	if err := handle.AbandonErr(); err == nil {
+		t.Fatal("AbandonErr() = nil, want the refused close reported")
+	}
+	if state := readRunState(t, handle.SessionDir); state.Abandoned || state.Completed {
+		t.Fatalf("state abandoned=%v completed=%v, want neither", state.Abandoned, state.Completed)
+	}
+	if ends := topLevelRunEnds(t, handle.SessionDir); len(ends) != 0 {
+		t.Fatalf("top-level run_end events = %v, want none", ends)
+	}
+	if closed, err := runlock.IsClosed(handle.SessionDir); err != nil || closed {
 		t.Fatalf("closed=%v err=%v, want the run left open", closed, err)
 	}
 }

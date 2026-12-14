@@ -375,8 +375,10 @@ func (r *tuiProcessRunner) compositeWriterFor(scope outputScope, stream, ext str
 // from the caller's perspective; ProcessResult is always populated.
 func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir string) (iexec.ProcessResult, error) {
 	r.coord.holdIfQuitting()
+	// The command runs in a process group of its own, which is not the
+	// terminal's foreground group: it gets no terminal stdin, since reading
+	// the terminal would stop it, and the TUI owns the terminal anyway.
 	c := exec.Command("sh", "-c", cmd) // #nosec G204
-	c.Stdin = os.Stdin
 	if workdir != "" {
 		c.Dir = filepath.Clean(workdir) // #nosec G304
 	}
@@ -392,9 +394,9 @@ func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir stri
 	c.Stdout = stdoutW
 	c.Stderr = stderrW
 
-	err := c.Run()
-	// A quit leaves the subprocess running; once it exits, park instead of
-	// reporting a result the runner would record.
+	err := r.coord.runSubprocess(c)
+	// A quit leaves the subprocess running and a cancel stops it; either way,
+	// park instead of reporting a result the runner would record.
 	r.coord.holdIfQuitting()
 	exitCode := 0
 	if err != nil {
@@ -553,9 +555,9 @@ func (r *tuiProcessRunner) runScript(path string, stdin []byte, captureStdout bo
 	c.Stdout = stdoutW
 	c.Stderr = stderrW
 
-	err := c.Run()
-	// A quit leaves the subprocess running; once it exits, park instead of
-	// reporting a result the runner would record.
+	err := r.coord.runSubprocess(c)
+	// A quit leaves the subprocess running and a cancel stops it; either way,
+	// park instead of reporting a result the runner would record.
 	r.coord.holdIfQuitting()
 	exitCode := 0
 	if err != nil {

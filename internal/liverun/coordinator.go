@@ -33,22 +33,37 @@ type Coordinator struct {
 	altScreenRequested bool // ShowTUIMsg has been sent at least once
 	terminalErr        error
 
-	// Quit handling (see quit.go): supervised agent invocations that
-	// StopForQuit may cancel, whether the user has quit, and the channel that
-	// parks the runner goroutine after a quit. halt is never closed in
-	// production because the process exits after the quit.
-	agents   map[*activeAgent]struct{}
-	quitting bool
-	halt     chan struct{}
+	// Quit and cancel handling (see quit.go): supervised agent invocations
+	// that StopForQuit or StopForCancel may cancel, shell commands and scripts
+	// that only StopForCancel stops, whether the user has quit or canceled,
+	// and the channel that parks the runner goroutine afterwards. halt is
+	// never closed in production: the process exits or is replaced.
+	agents       map[*activeAgent]struct{}
+	subprocesses map[*activeSubprocess]struct{}
+	quitting     bool
+	canceling    bool
+	halt         chan struct{}
+	// stopped is closed by StopForQuit and StopForCancel, so a runner waiting
+	// on a UI step reply parks instead of waiting for a TUI that has exited.
+	stopped  chan struct{}
+	stopOnce sync.Once
+	// onPark, set by StopForCancel, runs once on the first goroutine that
+	// parks; parked is closed after it has run.
+	onPark   func()
+	parkOnce sync.Once
+	parked   chan struct{}
 }
 
 // NewCoordinator creates a Coordinator for a live workflow run.
 func NewCoordinator(program terminalProgram, sessionDir string) *Coordinator {
 	return &Coordinator{
-		program:    program,
-		sessionDir: sessionDir,
-		agents:     map[*activeAgent]struct{}{},
-		halt:       make(chan struct{}),
+		program:      program,
+		sessionDir:   sessionDir,
+		agents:       map[*activeAgent]struct{}{},
+		subprocesses: map[*activeSubprocess]struct{}{},
+		halt:         make(chan struct{}),
+		stopped:      make(chan struct{}),
+		parked:       make(chan struct{}),
 	}
 }
 
@@ -146,7 +161,14 @@ func (c *Coordinator) HandleUIStep(req *model.UIStepRequest) (model.UIStepResult
 	}
 	reply := make(chan model.UIStepResult, 1)
 	c.send(&UIRequestMsg{Request: *req, Reply: reply})
-	return <-reply, nil
+	select {
+	case result := <-reply:
+		return result, nil
+	case <-c.stopped:
+		// The TUI has exited and will never reply.
+		c.park()
+		return model.UIStepResult{}, ErrQuitRequested
+	}
 }
 
 // send delivers msg to the TUI program. p.Send is non-blocking (channel with
