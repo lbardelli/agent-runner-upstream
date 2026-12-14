@@ -277,7 +277,7 @@ func (m *Model) View() string {
 		contentWidth = 80
 	}
 
-	b.WriteString(titleStyle.Render(m.req.Title))
+	b.WriteString(titleStyle.Render(tuistyle.Sanitize(m.req.Title)))
 	b.WriteString("\n\n")
 
 	if m.req.Body != "" {
@@ -286,11 +286,12 @@ func (m *Model) View() string {
 	}
 
 	for idx, input := range m.req.Inputs {
-		fmt.Fprintf(&b, "%s:\n", inputPromptStyle.Render(input.Prompt))
+		fmt.Fprintf(&b, "%s:\n", inputPromptStyle.Render(tuistyle.Sanitize(input.Prompt)))
 		for i, opt := range input.Options {
+			opt = tuistyle.Sanitize(opt)
 			switch {
 			case idx == m.focus && i == m.selections[idx]:
-				fmt.Fprintf(&b, "  %s %s\n", tuistyle.FocusedSelectorPrefix, opt)
+				fmt.Fprintf(&b, "  %s\n", tuistyle.FocusedOptionRow.Render(tuistyle.FocusedSelectorPrefix+" "+opt))
 			case i == m.selections[idx]:
 				fmt.Fprintf(&b, "  %s %s\n", tuistyle.SelectedSelectorPrefix, opt)
 			default:
@@ -303,7 +304,7 @@ func (m *Model) View() string {
 	if !m.isSimplePicker() {
 		labels := make([]string, len(m.req.Actions))
 		for i, action := range m.req.Actions {
-			labels[i] = action.Label
+			labels[i] = tuistyle.Sanitize(action.Label)
 		}
 		b.WriteString(tuistyle.RenderButtonRow(labels, m.focus-len(m.req.Inputs), 0))
 

@@ -1543,6 +1543,7 @@ func (m *Model) liveUIDetailLines(width int) []string {
 		if doc.sections[i].label == currentFormLabel {
 			doc.sections[i].body = m.liveUI.View()
 			doc.sections[i].copy = ""
+			doc.sections[i].styled = true
 			break
 		}
 	}

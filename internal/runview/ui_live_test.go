@@ -9,6 +9,8 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 
 	iexec "github.com/codagent/agent-runner/internal/exec"
 	"github.com/codagent/agent-runner/internal/liverun"
@@ -604,6 +606,39 @@ func TestLiveUIRequestCtrlCExitsImmediately(t *testing.T) {
 	case got := <-reply:
 		t.Fatalf("ctrl+c should not resolve UI step, got %+v", got)
 	default:
+	}
+}
+
+func TestLiveUIRequestKeepsFocusedButtonHighlight(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	pick := &StepNode{ID: "intro-ui", Type: NodeUI, Status: StatusInProgress, Parent: root}
+	root.Children = []*StepNode{pick}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.altScreen = true
+	m.running = true
+
+	updated, _ := m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID: "intro-ui",
+			Title:  "Intro",
+			Actions: []model.UIAction{
+				{Label: "Continue", Outcome: "continue"},
+				{Label: "Stop", Outcome: "stop"},
+			},
+		},
+		Reply: make(chan model.UIStepResult, 1),
+	})
+	m = updated.(*Model)
+
+	view := m.View()
+	if want := tuistyle.FocusedButton.Render("[ Continue ]"); !strings.Contains(view, want) {
+		t.Fatalf("embedded form should keep the focused button highlight %q, got:\n%q", want, view)
+	}
+	if !strings.Contains(tuistyle.Sanitize(view), "[ Stop ]") {
+		t.Fatalf("embedded form should show the unfocused button, got:\n%s", tuistyle.Sanitize(view))
 	}
 }
 

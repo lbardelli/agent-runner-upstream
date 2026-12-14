@@ -37,6 +37,10 @@ type detailSection struct {
 	kind  detailRailKind
 	body  string
 	copy  string
+	// styled marks a body that is already rendered for the terminal, such as
+	// the live UI-step form. Its ANSI styling is kept so focus highlights
+	// stay visible.
+	styled bool
 }
 
 type detailBuildOptions struct {
@@ -698,7 +702,11 @@ func (doc detailDocument) renderScreen() []string {
 		}
 		style := detailRailStyle(section.kind)
 		lines = append(lines, style.Render("▎ "+tuistyle.Sanitize(section.label)))
-		for _, line := range wrappedPlainLines(section.body, doc.width-3) {
+		bodyLines := wrappedPlainLines(section.body, doc.width-3)
+		if section.styled {
+			bodyLines = wrappedStyledLines(section.body, doc.width-3)
+		}
+		for _, line := range bodyLines {
 			lines = append(lines, style.Render("▎ ")+tuistyle.NormalStyle.Render(line))
 		}
 	}
@@ -731,6 +739,23 @@ func detailRailStyle(kind detailRailKind) lipgloss.Style {
 	default:
 		return lipgloss.NewStyle().Foreground(tuistyle.SuccessGreen)
 	}
+}
+
+// wrappedStyledLines keeps pre-rendered lines that fit the width with their
+// styling, and falls back to plain wrapping for any line that does not.
+func wrappedStyledLines(text string, width int) []string {
+	if width < 1 {
+		width = 1
+	}
+	var lines []string
+	for _, line := range strings.Split(text, "\n") {
+		if lipgloss.Width(line) <= width {
+			lines = append(lines, line)
+			continue
+		}
+		lines = append(lines, wrappedPlainLines(line, width)...)
+	}
+	return lines
 }
 
 func wrappedPlainLines(text string, width int) []string {

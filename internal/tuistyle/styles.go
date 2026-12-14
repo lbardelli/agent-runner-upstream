@@ -53,6 +53,7 @@ var (
 	ButtonStyle       = lipgloss.NewStyle()
 	FocusedButton     = lipgloss.NewStyle().Foreground(ButtonOnAccentText).Background(AccentCyan)
 	FocusedOption     = lipgloss.NewStyle().Foreground(AccentCyan).Bold(true)
+	FocusedOptionRow  = lipgloss.NewStyle().Foreground(ButtonOnAccentText).Background(AccentCyan).Bold(true)
 	DividerStyle      = lipgloss.NewStyle().Foreground(DimText)
 	DetailHeaderStyle = lipgloss.NewStyle().Foreground(AccentCyan).Bold(true).Underline(true)
 	InsetBarStyle     = lipgloss.NewStyle().Foreground(SuccessGreen)

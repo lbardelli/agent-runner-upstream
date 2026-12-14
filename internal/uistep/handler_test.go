@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 
 	"github.com/codagent/agent-runner/internal/model"
 	"github.com/codagent/agent-runner/internal/tuistyle"
@@ -25,6 +27,33 @@ func TestUIModelRendersInputsAndActionsTogether(t *testing.T) {
 	}
 	if strings.Contains(view, "Option") || strings.Contains(view, "Select") {
 		t.Fatalf("View() should not render keyboard hints inline:\n%s", view)
+	}
+}
+
+func TestUIModelHighlightsFocusedOptionAndButton(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	for _, dark := range []bool{true, false} {
+		lipgloss.SetHasDarkBackground(dark)
+		m := newModel(cancelableAdapterRequest())
+
+		view := m.View()
+		if want := tuistyle.FocusedOptionRow.Render(tuistyle.FocusedSelectorPrefix + " claude"); !strings.Contains(view, want) {
+			t.Fatalf("dark=%v: focused option should be highlighted with %q, got:\n%q", dark, want, view)
+		}
+		if want := tuistyle.ButtonStyle.Render("[ Continue ]"); !strings.Contains(view, want) {
+			t.Fatalf("dark=%v: unfocused button should stay visible as %q, got:\n%q", dark, want, view)
+		}
+
+		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		view = next.(*uiModel).View()
+		if want := tuistyle.FocusedButton.Render("[ Continue ]"); !strings.Contains(view, want) {
+			t.Fatalf("dark=%v: focused button should be highlighted with %q, got:\n%q", dark, want, view)
+		}
+		if want := tuistyle.SelectedSelectorPrefix + " claude"; !strings.Contains(tuistyle.Sanitize(view), want) {
+			t.Fatalf("dark=%v: unfocused input should keep its selection marker %q, got:\n%s", dark, want, tuistyle.Sanitize(view))
+		}
 	}
 }
 
