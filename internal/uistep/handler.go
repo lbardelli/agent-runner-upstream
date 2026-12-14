@@ -308,7 +308,9 @@ func (m *Model) Render() (view string, focusedLine int) {
 
 	labels := make([]string, len(m.req.Actions))
 	for i, action := range m.req.Actions {
-		labels[i] = tuistyle.Sanitize(action.Label)
+		// A button always renders on one line, so line breaks in a label
+		// become spaces.
+		labels[i] = strings.Join(strings.Fields(tuistyle.Sanitize(action.Label)), " ")
 	}
 	focusedAction, actionFocused := m.focusedActionIndex()
 	for _, row := range buttonRows(labels, contentWidth) {
@@ -330,12 +332,13 @@ type buttonRow struct {
 
 // buttonRows splits the action buttons into rows that fit width, breaking
 // between buttons so that no button is split across lines. A button wider
-// than width gets a row of its own.
+// than width gets a row of its own. Widths are measured like the live-run
+// pane measures them, so a row that fits here is never re-wrapped there.
 func buttonRows(labels []string, width int) []buttonRow {
 	var rows []buttonRow
 	rowWidth := 0
 	for i, label := range labels {
-		w := runewidth.StringWidth("[ " + label + " ]")
+		w := lipgloss.Width("[ " + label + " ]")
 		if len(rows) > 0 && rowWidth+2+w <= width {
 			last := &rows[len(rows)-1]
 			last.labels = append(last.labels, label)

@@ -166,6 +166,29 @@ func TestUIModelWrapsButtonRowBetweenButtons(t *testing.T) {
 	}
 }
 
+func TestUIModelKeepsEachButtonLabelOnOneLine(t *testing.T) {
+	m := newModel(&model.UIStepRequest{
+		StepID: "save",
+		Title:  "Save",
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Save\nand   exit", Outcome: "save"},
+			{Label: "A label much wider than twenty columns", Outcome: "long"},
+		},
+	})
+
+	view := tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "[ Continue ]  [ Save and exit ]") {
+		t.Fatalf("line breaks in a label should render as spaces, got:\n%s", view)
+	}
+
+	m.SetWidth(20)
+	view = tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "\n[ A label much wider than twenty columns ]\n") {
+		t.Fatalf("a button wider than the form should take a row of its own, got:\n%s", view)
+	}
+}
+
 func TestUIModelLeftRightMoveFocusedInputSelection(t *testing.T) {
 	m := newModel(cancelableAdapterRequest())
 

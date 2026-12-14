@@ -152,6 +152,9 @@ type Model struct {
 	liveUI       *uistep.Model
 	liveUIStepID string
 	liveUIReply  chan<- model.UIStepResult
+	// liveUIShown records whether the live form was visible after the last
+	// update, so the form's focus is brought into view when it appears.
+	liveUIShown bool
 }
 
 // ResumeAgentCLI returns the agent CLI name captured from a ResumeMsg in
@@ -606,6 +609,24 @@ func (m *Model) hasLiveUpdates() bool {
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	m.revealLiveUIFocusOnShow()
+	return next, cmd
+}
+
+// revealLiveUIFocusOnShow brings the live form's focused control into view
+// when the form becomes visible: when it opens, or when the selection
+// returns to its step. Scrolling a form that stays visible is left to the
+// user.
+func (m *Model) revealLiveUIFocusOnShow() {
+	visible := m.liveUIVisible()
+	if visible && !m.liveUIShown {
+		m.scrollLiveUIFocusIntoView()
+	}
+	m.liveUIShown = visible
+}
+
+func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.handleWindowSize(msg)
@@ -704,6 +725,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleUIRequestMsg(msg *liverun.UIRequestMsg) (tea.Model, tea.Cmd) {
 	m.liveUI = uistep.NewModel(&msg.Request)
+	m.liveUIShown = false
 	m.liveUIStepID = msg.Request.StepID
 	m.liveUIReply = msg.Reply
 	m.refreshData()

@@ -479,8 +479,8 @@ func TestLiveUIRequestJKKeysScrollText(t *testing.T) {
 
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("k")})
 	m = updated.(*Model)
-	if m.detailOffset != 0 {
-		t.Fatalf("k should scroll live UI back to top, got offset %d", m.detailOffset)
+	if m.detailOffset != before {
+		t.Fatalf("k should scroll live UI back up to offset %d, got %d", before, m.detailOffset)
 	}
 }
 
@@ -815,6 +815,77 @@ func TestLiveUIRequestKeepsFocusedControlInViewAfterResize(t *testing.T) {
 	m = updated.(*Model)
 	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
 		t.Fatalf("focused Continue should stay on screen after the terminal shrinks, got %q", seg)
+	}
+}
+
+func TestLiveUIRequestKeepsWideCharacterButtonsWholeInNarrowPane(t *testing.T) {
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Actions: []model.UIAction{
+			{Label: "🇺🇸 USA", Outcome: "usa"},
+			{Label: "🇬🇧 UK", Outcome: "uk"},
+		},
+	})
+	// The form body gets 20 columns. Each button fits on its own, but the
+	// pair is 21 columns once each flag counts as two.
+	view := tuistyle.Sanitize(strings.Join(m.liveUIDetailLines(23), "\n"))
+	for _, button := range []string{"[ 🇺🇸 USA ]", "[ 🇬🇧 UK ]"} {
+		if !strings.Contains(view, button) {
+			t.Fatalf("button %q should stay whole on one line, got:\n%s", button, view)
+		}
+	}
+}
+
+func TestLiveUIRequestShowsFocusedControlWhenFormBecomesVisible(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	pick := &StepNode{ID: "intro-ui", Type: NodeUI, Status: StatusInProgress, Parent: root}
+	build := &StepNode{ID: "build", Type: NodeShell, Status: StatusPending, Parent: root}
+	root.Children = []*StepNode{pick, build}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.altScreen = true
+	m.running = true
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
+	m = updated.(*Model)
+
+	updated, _ = m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID: "intro-ui",
+			Title:  "Intro",
+			Body:   strings.Repeat("A long explanation that fills the pane. ", 40),
+			Actions: []model.UIAction{
+				{Label: "Continue", Outcome: "continue"},
+				{Label: "Stop", Outcome: "stop"},
+			},
+		},
+		Reply: make(chan model.UIStepResult, 1),
+	})
+	m = updated.(*Model)
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("a newly opened form should show its focused Continue, got %q", seg)
+	}
+
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(*Model)
+	if got := m.selectedNode(); got != build {
+		t.Fatalf("selected node = %v, want build", got)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m = updated.(*Model)
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("returning to the form's step should show its focused Continue, got %q", seg)
+	}
+
+	// Scrolling the visible form stays the user's choice.
+	for i := 0; i < 100; i++ {
+		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+		m = updated.(*Model)
+	}
+	if view := tuistyle.Sanitize(m.View()); strings.Contains(view, "Continue") || !strings.Contains(view, "Intro") {
+		t.Fatalf("scrolling up should show the top of the form, got:\n%s", view)
 	}
 }
 
