@@ -355,7 +355,7 @@ func (r deadlineGH) Run(ctx context.Context, _ string, args []string, _ []byte) 
 		r.testing.Fatalf("gh %v was invoked without a deadline", args)
 	}
 	if len(args) > 1 && args[1] == "create" {
-		return "https://github.com/Codagent-AI/agent-runner/issues/42", nil
+		return "https://github.com/lbardelli/agent-runner-upstream/issues/42", nil
 	}
 	return "[]", nil
 }
@@ -382,14 +382,14 @@ func TestPublishCorrectnessCreatesOneFocusedRedactedIssue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("publish correctness: %v", err)
 	}
-	if len(result.Findings) != 1 || result.Findings[0].PublicationState != "created" || result.Findings[0].IssueURL != "https://github.com/Codagent-AI/agent-runner/issues/42" {
+	if len(result.Findings) != 1 || result.Findings[0].PublicationState != "created" || result.Findings[0].IssueURL != "https://github.com/lbardelli/agent-runner-upstream/issues/42" {
 		t.Fatalf("findings = %#v", result.Findings)
 	}
 	if got := runner.createCalls(); got != 1 {
 		t.Fatalf("issue creates = %d, want 1 (%#v)", got, runner.calls)
 	}
 	create := runner.calls[len(runner.calls)-2]
-	if got := strings.Join(create.args, " "); !strings.Contains(got, "--repo Codagent-AI/agent-runner") || !strings.Contains(got, "--title [auto-audit]") {
+	if got := strings.Join(create.args, " "); !strings.Contains(got, "--repo lbardelli/agent-runner-upstream") || !strings.Contains(got, "--title [auto-audit]") {
 		t.Fatalf("create argv = %q", got)
 	}
 	body := string(create.stdin)
@@ -414,8 +414,8 @@ func TestPublishCorrectnessSetsBugTypeAfterCreatingIssue(t *testing.T) {
 		t.Fatalf("finding = %#v", result.Findings[0])
 	}
 	if got, want := runner.callArgs(), []string{
-		"gh issue create --repo Codagent-AI/agent-runner --title [auto-audit] retry state is lost --body-file -",
-		"gh api --method PATCH repos/Codagent-AI/agent-runner/issues/42 -f type=Bug",
+		"gh issue create --repo lbardelli/agent-runner-upstream --title [auto-audit] retry state is lost --body-file -",
+		"gh api --method PATCH repos/lbardelli/agent-runner-upstream/issues/42 -f type=Bug",
 	}; !strings.Contains(strings.Join(got, "\n"), strings.Join(want, "\n")) {
 		t.Fatalf("GitHub calls = %#v, want create followed by type PATCH", got)
 	}
@@ -429,7 +429,7 @@ func TestPublishCorrectnessRecordsBugTypeFailureWithoutFailingPublication(t *tes
 		t.Fatal(err)
 	}
 	finding := result.Findings[0]
-	if finding.PublicationState != "created" || finding.IssueURL != "https://github.com/Codagent-AI/agent-runner/issues/42" {
+	if finding.PublicationState != "created" || finding.IssueURL != "https://github.com/lbardelli/agent-runner-upstream/issues/42" {
 		t.Fatalf("finding = %#v", finding)
 	}
 	data, err := json.Marshal(finding)
@@ -447,13 +447,13 @@ func TestPublishCorrectnessRecordsBugTypeFailureWithoutFailingPublication(t *tes
 
 func TestPublishCorrectnessLinksOpenDuplicateWithoutMutation(t *testing.T) {
 	request, prepared := correctnessFixture(t)
-	runner := &recordingGH{semantic: []ghIssue{{URL: "https://github.com/Codagent-AI/agent-runner/issues/7", State: "OPEN", Body: causeMarker("runner-retry-loss")}}}
+	runner := &recordingGH{semantic: []ghIssue{{URL: "https://github.com/lbardelli/agent-runner-upstream/issues/7", State: "OPEN", Body: causeMarker("runner-retry-loss")}}}
 
 	result, err := PublishCorrectness(request, prepared, CorrectnessCandidates{Candidates: []CorrectnessCandidate{confirmedCandidate()}}, runner)
 	if err != nil {
 		t.Fatalf("publish correctness: %v", err)
 	}
-	if finding := result.Findings[0]; finding.PublicationState != "duplicate" || finding.DuplicateURL != "https://github.com/Codagent-AI/agent-runner/issues/7" {
+	if finding := result.Findings[0]; finding.PublicationState != "duplicate" || finding.DuplicateURL != "https://github.com/lbardelli/agent-runner-upstream/issues/7" {
 		t.Fatalf("finding = %#v", finding)
 	}
 	if got := runner.createCalls(); got != 0 {
@@ -469,7 +469,7 @@ func TestPublishCorrectnessLinksOpenDuplicateWithoutMutation(t *testing.T) {
 func TestPublishCorrectnessDoesNotTrustUnverifiedModelDuplicate(t *testing.T) {
 	request, prepared := correctnessFixture(t)
 	candidate := confirmedCandidate()
-	candidate.SemanticDuplicate = Duplicate{State: "open", URL: "https://github.com/Codagent-AI/agent-runner/issues/9", DefectKey: "runner-retry-loss"}
+	candidate.SemanticDuplicate = Duplicate{State: "open", URL: "https://github.com/lbardelli/agent-runner-upstream/issues/9", DefectKey: "runner-retry-loss"}
 	runner := &recordingGH{view: &ghIssue{URL: candidate.SemanticDuplicate.URL, State: "CLOSED"}}
 
 	result, err := PublishCorrectness(request, prepared, CorrectnessCandidates{Candidates: []CorrectnessCandidate{candidate}}, runner)
@@ -487,7 +487,7 @@ func TestPublishCorrectnessDoesNotTrustUnverifiedModelDuplicate(t *testing.T) {
 func TestPublishCorrectnessLinksModelSelectedManualDuplicateAfterGHVerification(t *testing.T) {
 	request, prepared := correctnessFixture(t)
 	candidate := confirmedCandidate()
-	candidate.SemanticDuplicate = Duplicate{State: "open", URL: "https://github.com/Codagent-AI/agent-runner/issues/9", DefectKey: candidate.DefectKey}
+	candidate.SemanticDuplicate = Duplicate{State: "open", URL: "https://github.com/lbardelli/agent-runner-upstream/issues/9", DefectKey: candidate.DefectKey}
 	runner := &recordingGH{view: &ghIssue{URL: candidate.SemanticDuplicate.URL, State: "OPEN", Body: "manually filed issue without an audit marker"}}
 
 	result, err := PublishCorrectness(request, prepared, CorrectnessCandidates{Candidates: []CorrectnessCandidate{candidate}}, runner)
@@ -506,7 +506,7 @@ func TestPublishCorrectnessKeepsAmbiguousDuplicateCandidateRetryable(t *testing.
 	request, prepared := correctnessFixture(t)
 	runner := &recordingGH{}
 	candidate := confirmedCandidate()
-	candidate.SemanticDuplicate = Duplicate{State: "ambiguous", URL: "https://github.com/Codagent-AI/agent-runner/issues/8", DefectKey: "runner-retry-loss"}
+	candidate.SemanticDuplicate = Duplicate{State: "ambiguous", URL: "https://github.com/lbardelli/agent-runner-upstream/issues/8", DefectKey: "runner-retry-loss"}
 
 	result, err := PublishCorrectness(request, prepared, CorrectnessCandidates{Candidates: []CorrectnessCandidate{candidate}}, runner)
 	if err != nil {
@@ -523,7 +523,7 @@ func TestPublishCorrectnessKeepsAmbiguousDuplicateCandidateRetryable(t *testing.
 func TestPublishCorrectnessVerifiesClosedRecurrenceBeforeCreating(t *testing.T) {
 	request, prepared := correctnessFixture(t)
 	candidate := confirmedCandidate()
-	candidate.SemanticDuplicate = Duplicate{State: "closed", URL: "https://github.com/Codagent-AI/agent-runner/issues/8", DefectKey: candidate.DefectKey}
+	candidate.SemanticDuplicate = Duplicate{State: "closed", URL: "https://github.com/lbardelli/agent-runner-upstream/issues/8", DefectKey: candidate.DefectKey}
 	runner := &recordingGH{view: &ghIssue{URL: candidate.SemanticDuplicate.URL, State: "CLOSED", Body: causeMarker(candidate.DefectKey)}}
 
 	result, err := PublishCorrectness(request, prepared, CorrectnessCandidates{Candidates: []CorrectnessCandidate{candidate}}, runner)
@@ -540,7 +540,7 @@ func TestPublishCorrectnessVerifiesClosedRecurrenceBeforeCreating(t *testing.T) 
 
 func TestPublishCorrectnessDoesNotLinkSimilarIssueWithDifferentCause(t *testing.T) {
 	request, prepared := correctnessFixture(t)
-	runner := &recordingGH{semantic: []ghIssue{{URL: "https://github.com/Codagent-AI/agent-runner/issues/7", State: "OPEN", Body: causeMarker("different-cause")}}}
+	runner := &recordingGH{semantic: []ghIssue{{URL: "https://github.com/lbardelli/agent-runner-upstream/issues/7", State: "OPEN", Body: causeMarker("different-cause")}}}
 
 	result, err := PublishCorrectness(request, prepared, CorrectnessCandidates{Candidates: []CorrectnessCandidate{confirmedCandidate()}}, runner)
 	if err != nil {
@@ -584,7 +584,7 @@ func TestPublishCorrectnessRetriesFailedCreationThroughExactMarker(t *testing.T)
 	if first.Findings[0].PublicationState != "failed" {
 		t.Fatalf("first finding = %#v", first.Findings[0])
 	}
-	retry := &recordingGH{marker: []ghIssue{{URL: "https://github.com/Codagent-AI/agent-runner/issues/42", State: "OPEN", Body: first.Findings[0].Marker}}}
+	retry := &recordingGH{marker: []ghIssue{{URL: "https://github.com/lbardelli/agent-runner-upstream/issues/42", State: "OPEN", Body: first.Findings[0].Marker}}}
 	second, err := PublishCorrectness(request, prepared, CorrectnessCandidates{Candidates: []CorrectnessCandidate{candidate}}, retry)
 	if err != nil {
 		t.Fatalf("retry publish: %v", err)
@@ -598,7 +598,7 @@ func TestPublishCorrectnessSetsBugTypeOnRecoveredOwnIssue(t *testing.T) {
 	request, prepared := correctnessFixture(t)
 	candidate := confirmedCandidate()
 	marker := findingFor(&candidate, candidate.DefectKey, "pending", "", "").Marker
-	runner := &recordingGH{marker: []ghIssue{{URL: "https://github.com/Codagent-AI/agent-runner/issues/73", State: "OPEN", Body: marker}}}
+	runner := &recordingGH{marker: []ghIssue{{URL: "https://github.com/lbardelli/agent-runner-upstream/issues/73", State: "OPEN", Body: marker}}}
 	result, err := PublishCorrectness(request, prepared, CorrectnessCandidates{Candidates: []CorrectnessCandidate{candidate}}, runner)
 	if err != nil {
 		t.Fatal(err)
@@ -606,7 +606,7 @@ func TestPublishCorrectnessSetsBugTypeOnRecoveredOwnIssue(t *testing.T) {
 	if finding := result.Findings[0]; finding.PublicationState != "created" || finding.IssueURL != runner.marker[0].URL {
 		t.Fatalf("recovered finding = %#v", finding)
 	}
-	if got := runner.callArgs(); len(got) != 3 || got[2] != "gh api --method PATCH repos/Codagent-AI/agent-runner/issues/73 -f type=Bug" {
+	if got := runner.callArgs(); len(got) != 3 || got[2] != "gh api --method PATCH repos/lbardelli/agent-runner-upstream/issues/73 -f type=Bug" {
 		t.Fatalf("GitHub calls = %#v, want recovered issue type PATCH", got)
 	}
 	if runner.createCalls() != 0 {
@@ -618,7 +618,7 @@ func TestPublishCorrectnessRecordsRecoveredIssueTypeFailure(t *testing.T) {
 	request, prepared := correctnessFixture(t)
 	candidate := confirmedCandidate()
 	marker := findingFor(&candidate, candidate.DefectKey, "pending", "", "").Marker
-	runner := &recordingGH{marker: []ghIssue{{URL: "https://github.com/Codagent-AI/agent-runner/issues/73", State: "OPEN", Body: marker}}, patchErr: errors.New("type update rejected")}
+	runner := &recordingGH{marker: []ghIssue{{URL: "https://github.com/lbardelli/agent-runner-upstream/issues/73", State: "OPEN", Body: marker}}, patchErr: errors.New("type update rejected")}
 	result, err := PublishCorrectness(request, prepared, CorrectnessCandidates{Candidates: []CorrectnessCandidate{candidate}}, runner)
 	if err != nil {
 		t.Fatal(err)
@@ -650,7 +650,7 @@ func TestExecutableRunnerUsesFixedGHArgumentsAndStdin(t *testing.T) {
 	bin := t.TempDir()
 	argsPath := filepath.Join(t.TempDir(), "argv")
 	stdinPath := filepath.Join(t.TempDir(), "stdin")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$FAKE_GH_ARGS\"\ncat >> \"$FAKE_GH_STDIN\"\nif [ \"$2\" = list ]; then printf '[]'; else printf 'https://github.com/Codagent-AI/agent-runner/issues/42\\n'; fi\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$FAKE_GH_ARGS\"\ncat >> \"$FAKE_GH_STDIN\"\nif [ \"$2\" = list ]; then printf '[]'; else printf 'https://github.com/lbardelli/agent-runner-upstream/issues/42\\n'; fi\n"
 	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -662,14 +662,14 @@ func TestExecutableRunnerUsesFixedGHArgumentsAndStdin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("publish through executable: %v", err)
 	}
-	if finding := result.Findings[0]; finding.IssueURL != "https://github.com/Codagent-AI/agent-runner/issues/42" {
+	if finding := result.Findings[0]; finding.IssueURL != "https://github.com/lbardelli/agent-runner-upstream/issues/42" {
 		t.Fatalf("finding = %#v", finding)
 	}
 	args, err := os.ReadFile(argsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := string(args); !strings.Contains(got, "--repo\nCodagent-AI/agent-runner\n") || !strings.Contains(got, "issue\ncreate\n") || !strings.Contains(got, "--body-file\n-\n") {
+	if got := string(args); !strings.Contains(got, "--repo\nlbardelli/agent-runner-upstream\n") || !strings.Contains(got, "issue\ncreate\n") || !strings.Contains(got, "--body-file\n-\n") {
 		t.Fatalf("fake gh argv = %q", got)
 	}
 	stdin, err := os.ReadFile(stdinPath)
@@ -685,16 +685,16 @@ func TestRepairIssueBodiesRestoresOnlyBlankAutoAuditIssues(t *testing.T) {
 	report := LocalReport{
 		SourceRunID: "source", ExecutionSessionID: "session",
 		Correctness: CorrectnessResult{Findings: []Finding{{
-			PublicationState: "created", IssueURL: "https://github.com/Codagent-AI/agent-runner/issues/42",
+			PublicationState: "created", IssueURL: "https://github.com/lbardelli/agent-runner-upstream/issues/42",
 			Marker: findingMarker("finding-1"), Candidate: confirmedCandidate(),
 		}}},
 	}
-	runner := &recordingGH{view: &ghIssue{URL: "https://github.com/Codagent-AI/agent-runner/issues/42", State: "OPEN", Title: "[auto-audit] retry state is lost", Body: "-"}}
+	runner := &recordingGH{view: &ghIssue{URL: "https://github.com/lbardelli/agent-runner-upstream/issues/42", State: "OPEN", Title: "[auto-audit] retry state is lost", Body: "-"}}
 	if repaired, err := repairIssueBodies(&report, runner); err != nil || repaired != 1 {
 		t.Fatalf("repair issue bodies = %d, %v", repaired, err)
 	}
 	edit := runner.calls[len(runner.calls)-2]
-	if got, want := strings.Join(edit.args, " "), "gh issue edit 42 --repo Codagent-AI/agent-runner --body-file -"; got != want {
+	if got, want := strings.Join(edit.args, " "), "gh issue edit 42 --repo lbardelli/agent-runner-upstream --body-file -"; got != want {
 		t.Fatalf("edit args = %q, want %q", got, want)
 	}
 	if body := string(edit.stdin); !strings.Contains(body, "## Observed behavior") || !strings.Contains(body, findingMarker("finding-1")) || !strings.Contains(body, causeMarker(report.Correctness.Findings[0].Candidate.DefectKey)) {
@@ -704,21 +704,21 @@ func TestRepairIssueBodiesRestoresOnlyBlankAutoAuditIssues(t *testing.T) {
 
 func TestRepairIssueBodiesSetsBugTypeAfterBodyRepair(t *testing.T) {
 	report := LocalReport{Correctness: CorrectnessResult{Findings: []Finding{{
-		PublicationState: "created", IssueURL: "https://github.com/Codagent-AI/agent-runner/issues/42",
+		PublicationState: "created", IssueURL: "https://github.com/lbardelli/agent-runner-upstream/issues/42",
 		Marker: findingMarker("finding-1"), Candidate: confirmedCandidate(),
 	}}}}
 	runner := &recordingGH{view: &ghIssue{URL: report.Correctness.Findings[0].IssueURL, State: "OPEN", Title: "[auto-audit] retry state is lost", Body: "-"}}
 	if repaired, err := repairIssueBodies(&report, runner); err != nil || repaired != 1 {
 		t.Fatalf("repair issue bodies = %d, %v", repaired, err)
 	}
-	if got := runner.callArgs(); len(got) < 3 || got[len(got)-2] != "gh issue edit 42 --repo Codagent-AI/agent-runner --body-file -" || got[len(got)-1] != "gh api --method PATCH repos/Codagent-AI/agent-runner/issues/42 -f type=Bug" {
+	if got := runner.callArgs(); len(got) < 3 || got[len(got)-2] != "gh issue edit 42 --repo lbardelli/agent-runner-upstream --body-file -" || got[len(got)-1] != "gh api --method PATCH repos/lbardelli/agent-runner-upstream/issues/42 -f type=Bug" {
 		t.Fatalf("GitHub calls = %#v, want edit followed by type PATCH", got)
 	}
 }
 
 func TestRepairIssueBodiesRecordsBugTypeFailure(t *testing.T) {
 	report := LocalReport{Correctness: CorrectnessResult{Findings: []Finding{{
-		PublicationState: "created", IssueURL: "https://github.com/Codagent-AI/agent-runner/issues/42",
+		PublicationState: "created", IssueURL: "https://github.com/lbardelli/agent-runner-upstream/issues/42",
 		Marker: findingMarker("finding-1"), Candidate: confirmedCandidate(),
 	}}}}
 	runner := &recordingGH{view: &ghIssue{URL: report.Correctness.Findings[0].IssueURL, State: "OPEN", Title: "[auto-audit] retry state is lost", Body: "-"}, patchErr: errors.New("type update rejected")}
@@ -740,7 +740,7 @@ func TestRepairIssueBodiesRecordsBugTypeFailure(t *testing.T) {
 
 func TestRepairIssueBodiesClearsResolvedTypeWarning(t *testing.T) {
 	report := LocalReport{Correctness: CorrectnessResult{Findings: []Finding{{
-		PublicationState: "created", IssueURL: "https://github.com/Codagent-AI/agent-runner/issues/42",
+		PublicationState: "created", IssueURL: "https://github.com/lbardelli/agent-runner-upstream/issues/42",
 		Marker: findingMarker("finding-1"), Candidate: confirmedCandidate(), Warning: "type update rejected",
 	}}}}
 	runner := &recordingGH{view: &ghIssue{URL: report.Correctness.Findings[0].IssueURL, State: "OPEN", Title: "[auto-audit] retry state is lost", Body: "-"}}
@@ -958,10 +958,10 @@ func (runner *recordingGH) Run(_ context.Context, name string, args []string, st
 		if runner.createErr != nil {
 			return "temporary create failure", runner.createErr
 		}
-		return "https://github.com/Codagent-AI/agent-runner/issues/42\n", nil
+		return "https://github.com/lbardelli/agent-runner-upstream/issues/42\n", nil
 	}
 	if len(args) >= 2 && args[0] == "issue" && args[1] == "view" {
-		issue := ghIssue{URL: "https://github.com/Codagent-AI/agent-runner/issues/9", State: "OPEN"}
+		issue := ghIssue{URL: "https://github.com/lbardelli/agent-runner-upstream/issues/9", State: "OPEN"}
 		if runner.view != nil {
 			issue = *runner.view
 		}
