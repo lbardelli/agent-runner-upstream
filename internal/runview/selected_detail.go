@@ -755,7 +755,10 @@ func wrappedStyledLines(text string, width int) []string {
 			lines = append(lines, line)
 			continue
 		}
-		lines = append(lines, carrySGR(strings.Split(ansi.Wrap(line, width, ""), "\n"))...)
+		// Wrap can keep a trailing hyphen one column past the limit, so
+		// hard-wrap its result to guarantee every line fits.
+		wrapped := ansi.Hardwrap(ansi.Wrap(line, width, ""), width, true)
+		lines = append(lines, carrySGR(strings.Split(wrapped, "\n"))...)
 	}
 	return lines
 }

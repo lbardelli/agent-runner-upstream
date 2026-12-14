@@ -624,10 +624,10 @@ func TestLiveUIRequestKeepsFocusedButtonHighlight(t *testing.T) {
 	})
 
 	view := m.View()
-	if seg := styledSegment(view, "Continue"); !hasBackground(seg) {
+	if seg := styledSegment(t, view, "Continue"); !hasBackground(seg) {
 		t.Fatalf("embedded form should keep the focused button highlight, got %q", seg)
 	}
-	if seg := styledSegment(view, "Stop"); hasBackground(seg) {
+	if seg := styledSegment(t, view, "Stop"); hasBackground(seg) {
 		t.Fatalf("unfocused button should not carry a background, got %q", seg)
 	}
 }
@@ -656,17 +656,104 @@ func TestLiveUIRequestKeepsFocusHighlightWhenNarrowPaneWraps(t *testing.T) {
 
 	view := strings.Join(m.liveUIDetailLines(paneWidth), "\n")
 	for _, word := range []string{"claude", "name"} {
-		if seg := styledSegment(view, word); !hasBackground(seg) {
+		if seg := styledSegment(t, view, word); !hasBackground(seg) {
 			t.Fatalf("wrapped focused option should keep its highlight on %q, got %q\n%s", word, seg, tuistyle.Sanitize(view))
 		}
 	}
-	if seg := styledSegment(view, "codex"); hasBackground(seg) {
+	if seg := styledSegment(t, view, "codex"); hasBackground(seg) {
 		t.Fatalf("unfocused option should not carry a background, got %q", seg)
 	}
 
 	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
 	m = updated.(*Model)
 	view = strings.Join(m.liveUIDetailLines(paneWidth), "\n")
+	assertFormFitsPane(t, view, paneWidth)
+	if seg := styledSegment(t, view, "Continue"); !hasBackground(seg) {
+		t.Fatalf("wrapped focused button should keep its highlight, got %q\n%s", seg, tuistyle.Sanitize(view))
+	}
+	if seg := styledSegment(t, view, "Stop"); hasBackground(seg) {
+		t.Fatalf("unfocused button should not carry a background, got %q", seg)
+	}
+	if seg := styledSegment(t, view, "name"); hasBackground(seg) {
+		t.Fatalf("highlight should not leak past the option once focus moves, got %q", seg)
+	}
+}
+
+func TestLiveUIRequestKeepsHighlightOnHyphenatedLabelInNarrowPane(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID:  "intro-ui",
+		Title:   "Intro",
+		Actions: []model.UIAction{{Label: "12345678901234567-x", Outcome: "continue"}},
+	})
+	const paneWidth = 22
+
+	view := strings.Join(m.liveUIDetailLines(paneWidth), "\n")
+	assertFormFitsPane(t, view, paneWidth)
+	for _, part := range []string{"12345678901234567", "-x"} {
+		if seg := styledSegment(t, view, part); !hasBackground(seg) {
+			t.Fatalf("wrapped hyphenated label should keep its highlight on %q, got %q\n%s", part, seg, tuistyle.Sanitize(view))
+		}
+	}
+}
+
+func TestLiveUIRequestScrollsFocusedControlIntoView(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(termenv.Ascii) })
+
+	m := liveUIFormModel(t, &model.UIStepRequest{
+		StepID: "intro-ui",
+		Title:  "Intro",
+		Body:   strings.Repeat("A long explanation that fills the pane. ", 40),
+		Inputs: []model.UIInput{{
+			Kind:    "single_select",
+			ID:      "cli",
+			Prompt:  "CLI",
+			Options: []string{"claude", "codex"},
+		}},
+		Actions: []model.UIAction{
+			{Label: "Continue", Outcome: "continue"},
+			{Label: "Stop", Outcome: "stop"},
+		},
+	})
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
+	m = updated.(*Model)
+
+	steps := []struct {
+		key     tea.KeyMsg
+		focused string
+	}{
+		{tea.KeyMsg{Type: tea.KeyTab}, "Continue"},
+		{tea.KeyMsg{Type: tea.KeyRight}, "Stop"},
+		{tea.KeyMsg{Type: tea.KeyShiftTab}, "Continue"},
+		{tea.KeyMsg{Type: tea.KeyShiftTab}, "claude"},
+	}
+	for _, step := range steps {
+		updated, _ = m.Update(step.key)
+		m = updated.(*Model)
+		if seg := styledSegment(t, m.View(), step.focused); !hasBackground(seg) {
+			t.Fatalf("after %s, focused %q should be on screen with its highlight, got %q", step.key, step.focused, seg)
+		}
+	}
+
+	// Scroll the form back to its top, then move focus to the actions again.
+	for i := 0; i < 100; i++ {
+		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+		m = updated.(*Model)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = updated.(*Model)
+	if seg := styledSegment(t, m.View(), "Continue"); !hasBackground(seg) {
+		t.Fatalf("tab from a scrolled-up form should bring Continue on screen, got %q", seg)
+	}
+}
+
+// assertFormFitsPane fails when a form line is wider than the detail pane,
+// where the renderer would clip it and drop its styling.
+func assertFormFitsPane(t *testing.T, view string, paneWidth int) {
+	t.Helper()
 	for _, line := range strings.Split(view, "\n") {
 		if !strings.HasPrefix(tuistyle.Sanitize(line), "▎") {
 			continue
@@ -674,15 +761,6 @@ func TestLiveUIRequestKeepsFocusHighlightWhenNarrowPaneWraps(t *testing.T) {
 		if w := lipgloss.Width(line); w > paneWidth {
 			t.Fatalf("line is %d columns, wider than the %d-column pane: %q", w, paneWidth, tuistyle.Sanitize(line))
 		}
-	}
-	if seg := styledSegment(view, "Continue"); !hasBackground(seg) {
-		t.Fatalf("wrapped focused button should keep its highlight, got %q\n%s", seg, tuistyle.Sanitize(view))
-	}
-	if seg := styledSegment(view, "Stop"); hasBackground(seg) {
-		t.Fatalf("unfocused button should not carry a background, got %q", seg)
-	}
-	if seg := styledSegment(view, "name"); hasBackground(seg) {
-		t.Fatalf("highlight should not leak past the option once focus moves, got %q", seg)
 	}
 }
 
@@ -707,22 +785,27 @@ func hasBackground(s string) bool {
 	return backgroundSGR.MatchString(s)
 }
 
-func lineWithText(view, text string) string {
+// lineWithText returns the rendered line showing text, failing the test when
+// text is not on screen.
+func lineWithText(t *testing.T, view, text string) string {
+	t.Helper()
 	for _, line := range strings.Split(view, "\n") {
 		if strings.Contains(tuistyle.Sanitize(line), text) {
 			return line
 		}
 	}
+	t.Fatalf("%q is not rendered:\n%s", text, tuistyle.Sanitize(view))
 	return ""
 }
 
 // styledSegment returns the styling in effect for text on its line: every
 // SGR sequence since the last reset before it, followed by text.
-func styledSegment(view, text string) string {
-	line := lineWithText(view, text)
+func styledSegment(t *testing.T, view, text string) string {
+	t.Helper()
+	line := lineWithText(t, view, text)
 	idx := strings.Index(line, text)
 	if idx < 0 {
-		return ""
+		t.Fatalf("%q is split by styling in line %q", text, line)
 	}
 	prefix := line[:idx]
 	var active []string

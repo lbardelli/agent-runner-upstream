@@ -268,6 +268,18 @@ func (m *Model) selectedInputs() map[string]string {
 }
 
 func (m *Model) View() string {
+	view, _ := m.render()
+	return view
+}
+
+// FocusedLine returns the index of the View line that shows the focused
+// option or action, so a scrolling host can keep it on screen.
+func (m *Model) FocusedLine() int {
+	_, line := m.render()
+	return line
+}
+
+func (m *Model) render() (view string, focusedLine int) {
 	var b strings.Builder
 	contentWidth := m.width
 	if contentWidth <= 0 {
@@ -288,6 +300,7 @@ func (m *Model) View() string {
 			opt = tuistyle.Sanitize(opt)
 			switch {
 			case idx == m.focus && i == m.selections[idx]:
+				focusedLine = strings.Count(b.String(), "\n")
 				fmt.Fprintf(&b, "  %s\n", tuistyle.FocusedOptionRow.Render(tuistyle.FocusedSelectorPrefix+" "+opt))
 			case i == m.selections[idx]:
 				fmt.Fprintf(&b, "  %s %s\n", tuistyle.SelectedSelectorPrefix, opt)
@@ -302,11 +315,14 @@ func (m *Model) View() string {
 	for i, action := range m.req.Actions {
 		labels[i] = tuistyle.Sanitize(action.Label)
 	}
+	if _, ok := m.focusedActionIndex(); ok {
+		focusedLine = strings.Count(b.String(), "\n")
+	}
 	b.WriteString(tuistyle.RenderButtonRow(labels, m.focus-len(m.req.Inputs), 0))
 	if len(m.req.Actions) > 0 {
 		b.WriteString("\n")
 	}
-	return b.String()
+	return b.String(), focusedLine
 }
 
 func renderBody(text string, width int) string {

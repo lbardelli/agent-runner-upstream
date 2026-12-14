@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -790,6 +791,9 @@ func (m *Model) handleLiveUIKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if updated, ok := next.(*uistep.Model); ok {
 		m.liveUI = updated
 	}
+	if m.liveUI != nil && !m.liveUI.Done() {
+		m.scrollLiveUIFocusIntoView()
+	}
 	if m.liveUI != nil && m.liveUI.Done() {
 		result := m.liveUI.Result()
 		reply := m.liveUIReply
@@ -1532,22 +1536,68 @@ func (m *Model) rightPaneLineCount(fallback int) int {
 }
 
 func (m *Model) liveUIDetailLines(width int) []string {
+	lines, _, _ := m.liveUIDetail(width)
+	return lines
+}
+
+// liveUIDetail renders the selected detail with the embedded form and returns
+// the first and last screen lines of the form's focused control.
+func (m *Model) liveUIDetail(width int) (lines []string, focusStart, focusEnd int) {
 	if m.liveUI == nil {
-		return nil
+		return nil, 0, 0
 	}
 	// The rail consumes three columns, so give the embedded form only the
 	// remaining selected-detail width before the document wraps it.
-	m.liveUI.SetWidth(max(1, width-3))
+	bodyWidth := max(1, width-3)
+	m.liveUI.SetWidth(bodyWidth)
+	view := m.liveUI.View()
 	doc := m.selectedDetailDocument(width)
 	for i := range doc.sections {
 		if doc.sections[i].label == currentFormLabel {
-			doc.sections[i].body = m.liveUI.View()
+			doc.sections[i].body = view
 			doc.sections[i].copy = ""
 			doc.sections[i].styled = true
 			break
 		}
 	}
-	return doc.renderScreen()
+	lines = doc.renderScreen()
+	formLabelLine := slices.IndexFunc(lines, func(line string) bool {
+		return tuistyle.Sanitize(line) == "▎ "+currentFormLabel
+	})
+	if formLabelLine < 0 {
+		return lines, 0, 0
+	}
+	// Map the focused View line to screen lines: every View line above it
+	// may wrap to several screen lines in the pane.
+	viewLines := strings.Split(view, "\n")
+	focused := min(m.liveUI.FocusedLine(), len(viewLines)-1)
+	focusStart = formLabelLine + 1
+	for _, line := range viewLines[:focused] {
+		focusStart += len(wrappedStyledLines(line, bodyWidth))
+	}
+	focusEnd = focusStart + len(wrappedStyledLines(viewLines[focused], bodyWidth)) - 1
+	return lines, focusStart, focusEnd
+}
+
+// scrollLiveUIFocusIntoView moves the detail viewport by the least amount
+// that shows the form's focused control.
+func (m *Model) scrollLiveUIFocusIntoView() {
+	if !m.liveUIVisible() {
+		return
+	}
+	lines, start, end := m.liveUIDetail(m.rightPaneWidth())
+	height := m.bodyHeight()
+	offset := min(m.detailOffset, max(0, len(lines)-height))
+	switch {
+	case start < offset:
+		m.followActive = false
+		m.followTail = false
+		m.detailOffset = start
+	case end >= offset+height:
+		m.detailOffset = min(end-height+1, start)
+	default:
+		m.detailOffset = offset
+	}
 }
 
 // rightPaneWidth estimates the right-pane width for selected-detail line

@@ -40,25 +40,25 @@ func TestUIModelHighlightsFocusedOptionAndButton(t *testing.T) {
 		m := newModel(cancelableAdapterRequest())
 
 		view := m.View()
-		if line := lineContaining(view, "claude"); !hasBackground(line) {
+		if line := lineContaining(t, view, "claude"); !hasBackground(line) {
 			t.Fatalf("dark=%v: focused option should carry a background highlight, got %q", dark, line)
 		}
-		if line := lineContaining(view, "codex"); hasBackground(line) {
+		if line := lineContaining(t, view, "codex"); hasBackground(line) {
 			t.Fatalf("dark=%v: unfocused option should not carry a background, got %q", dark, line)
 		}
-		if seg := segmentContaining(view, "Continue"); hasBackground(seg) {
+		if seg := segmentContaining(t, view, "Continue"); hasBackground(seg) {
 			t.Fatalf("dark=%v: unfocused button should not carry a background, got %q", dark, seg)
 		}
 
 		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
 		view = next.(*uiModel).View()
-		if seg := segmentContaining(view, "Continue"); !hasBackground(seg) {
+		if seg := segmentContaining(t, view, "Continue"); !hasBackground(seg) {
 			t.Fatalf("dark=%v: focused button should carry a background highlight, got %q", dark, seg)
 		}
-		if seg := segmentContaining(view, "Cancel"); hasBackground(seg) {
+		if seg := segmentContaining(t, view, "Cancel"); hasBackground(seg) {
 			t.Fatalf("dark=%v: unfocused button should not carry a background, got %q", dark, seg)
 		}
-		if line := lineContaining(view, "claude"); hasBackground(line) {
+		if line := lineContaining(t, view, "claude"); hasBackground(line) {
 			t.Fatalf("dark=%v: option should lose its highlight when focus leaves the input, got %q", dark, line)
 		}
 	}
@@ -75,7 +75,7 @@ func TestUIModelSingleInputFormTabFocusesContinue(t *testing.T) {
 
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
 	m = next.(*uiModel)
-	if seg := segmentContaining(m.View(), "Continue"); !hasBackground(seg) {
+	if seg := segmentContaining(t, m.View(), "Continue"); !hasBackground(seg) {
 		t.Fatalf("tab should focus the Continue button, got %q", seg)
 	}
 
@@ -94,22 +94,27 @@ func hasBackground(s string) bool {
 
 var backgroundSGR = regexp.MustCompile(`\x1b\[(?:\d+;)*48;`)
 
-func lineContaining(view, text string) string {
+// lineContaining returns the rendered line showing text, failing the test
+// when text is not on screen.
+func lineContaining(t *testing.T, view, text string) string {
+	t.Helper()
 	for _, line := range strings.Split(view, "\n") {
 		if strings.Contains(tuistyle.Sanitize(line), text) {
 			return line
 		}
 	}
+	t.Fatalf("%q is not rendered:\n%s", text, tuistyle.Sanitize(view))
 	return ""
 }
 
 // segmentContaining returns the styled run that renders text: from the last
 // SGR sequence before it through the end of text.
-func segmentContaining(view, text string) string {
-	line := lineContaining(view, text)
+func segmentContaining(t *testing.T, view, text string) string {
+	t.Helper()
+	line := lineContaining(t, view, text)
 	idx := strings.Index(line, text)
 	if idx < 0 {
-		return ""
+		t.Fatalf("%q is split by styling in line %q", text, line)
 	}
 	start := strings.LastIndex(line[:idx], "\x1b[")
 	if start < 0 {
