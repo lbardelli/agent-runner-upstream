@@ -1,5 +1,17 @@
 # agent-runner
 
+## 0.7.0
+
+### Minor Changes
+
+- [#21](https://github.com/lbardelli/agent-runner-upstream/pull/21) A `mode: ui` step can name the file it asks to approve with a new `document:` field; while it waits, the live run view approves it with `a`, previews it inline with `p`, or opens it in `$VISUAL`/`$EDITOR` with `o`, and `step_end` records the document's path and SHA-256.
+- [#22](https://github.com/lbardelli/agent-runner-upstream/pull/22) Pressing `x` in the live run view, after a confirmation, stops the run, marks it abandoned so `--resume` refuses it, and returns to the run list instead of exiting; `agent-runner close` now also appends a missing abandoned `run_end`.
+
+### Patch Changes
+
+- [#19](https://github.com/lbardelli/agent-runner-upstream/pull/19) Dev-audit issues, the audit repair script and the Docker smoke test now point at this fork; the smoke test builds from the checkout by default, with `--brew` for the old cask install.
+- [#20](https://github.com/lbardelli/agent-runner-upstream/pull/20) UI steps highlight the focused option and button, in the standalone form and in the live run view, and keep the focused control scrolled into view.
+
 ## 0.6.1
 
 ### Patch Changes
