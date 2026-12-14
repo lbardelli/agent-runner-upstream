@@ -794,20 +794,8 @@ func (m *Model) handleLiveUIKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if !m.liveUI.HandlesKey(msg.String()) {
 		return m.handleKey(msg)
 	}
-	// Enter never fires an action whose button the user cannot see: while
-	// that button is offscreen, Enter only scrolls it into view. An Enter
-	// that moves focus goes through, and the new focus is shown below.
-	if msg.String() == "enter" {
-		if action, ok := m.liveUI.EnterAction(); ok {
-			current, target, rendered := m.liveUILineOffsets(actionFormLine(action))
-			if !rendered {
-				return m, nil
-			}
-			if current != target {
-				m.detailOffset = target
-				return m, nil
-			}
-		}
+	if msg.String() == "enter" && m.holdEnterForOffscreenAction() {
+		return m, nil
 	}
 
 	next, _ := m.liveUI.Update(msg)
@@ -829,6 +817,26 @@ func (m *Model) handleLiveUIKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+// holdEnterForOffscreenAction keeps Enter from firing an action whose button
+// the user cannot see: while that button is offscreen, Enter only scrolls it
+// into view. It reports whether Enter was held. An Enter that only moves
+// focus is never held; the new focus is scrolled into view after the update.
+func (m *Model) holdEnterForOffscreenAction() bool {
+	action, ok := m.liveUI.EnterAction()
+	if !ok {
+		return false
+	}
+	current, target, rendered := m.liveUILineOffsets(actionFormLine(action))
+	if !rendered {
+		return true
+	}
+	if current != target {
+		m.detailOffset = target
+		return true
+	}
+	return false
 }
 
 func (m *Model) scrollLiveUI(delta int) {
