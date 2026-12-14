@@ -53,7 +53,23 @@ func Close(sessionDir string) error {
 		return fmt.Errorf("%w (PID %d)", ErrRunActive, activePID)
 	}
 	defer Delete(sessionDir)
+	return writeClosedMarker(sessionDir)
+}
 
+// CloseHeld writes the closed marker into sessionDir while this process
+// holds its run lock, as a live runner abandoning its own run does. It
+// refuses, leaving the run unchanged, when this process does not hold the
+// lock. The lock stays held: releasing it is the caller's job.
+func CloseHeld(sessionDir string) error {
+	if _, err := ProveHeld(sessionDir); err != nil {
+		return err
+	}
+	return writeClosedMarker(sessionDir)
+}
+
+// writeClosedMarker atomically publishes the closed marker in sessionDir and
+// syncs the directory. The caller must hold the run lock.
+func writeClosedMarker(sessionDir string) error {
 	tmp, err := os.CreateTemp(sessionDir, ClosedMarkerName+"-*.tmp")
 	if err != nil {
 		return fmt.Errorf("write closed marker: %w", err)

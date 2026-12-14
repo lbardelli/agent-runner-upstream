@@ -393,6 +393,9 @@ func (r *tuiProcessRunner) RunShell(cmd string, captureStdout bool, workdir stri
 	c.Stderr = stderrW
 
 	err := c.Run()
+	// A quit leaves the subprocess running; once it exits, park instead of
+	// reporting a result the runner would record.
+	r.coord.holdIfQuitting()
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -551,6 +554,9 @@ func (r *tuiProcessRunner) runScript(path string, stdin []byte, captureStdout bo
 	c.Stderr = stderrW
 
 	err := c.Run()
+	// A quit leaves the subprocess running; once it exits, park instead of
+	// reporting a result the runner would record.
+	r.coord.holdIfQuitting()
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError

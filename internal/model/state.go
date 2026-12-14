@@ -143,6 +143,10 @@ type RunState struct {
 	// The state file is preserved (not deleted) so the TUI can still display
 	// the run's metadata after completion.
 	Completed bool `json:"completed,omitempty"`
+	// Abandoned is set to true when the user cancels the run from the live
+	// run view. An abandoned run is also closed (see runlock.ClosedMarkerName)
+	// and never resumes.
+	Abandoned bool `json:"abandoned,omitempty"`
 	// WarningCount is the number of explicit terminal warning origins recorded
 	// by a successfully completed workflow.
 	WarningCount int `json:"warningCount,omitempty"`

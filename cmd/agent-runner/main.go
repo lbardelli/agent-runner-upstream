@@ -1303,6 +1303,9 @@ func runLiveTUIWithResult(h *runner.RunHandle, opts liveTUIOptions) liveTUIResul
 		fmt.Fprintf(os.Stderr, "agent-runner: %v\n", err)
 		return liveTUIResult{exitCode: 1, sessionDir: h.SessionDir}
 	}
+	if rv.CancelRequested() {
+		return cancelLiveRun(coord, resultCh, h.SessionDir, rv.OriginCwd())
+	}
 	if rv.ExitRequested() {
 		stopLiveRunForQuit(coord, liveRunQuitCleanupTimeout, os.Stderr)
 	}
@@ -1368,6 +1371,32 @@ func stopLiveRunForQuit(coord liveRunQuitStopper, timeout time.Duration, stderr 
 	default:
 		_, _ = fmt.Fprintln(stderr, "agent-runner: stopped the active agent step. Resume with agent-runner --resume.")
 	}
+}
+
+// cancelLiveRun handles a live run the user canceled from the run view: the
+// run is stopped and marked abandoned, then the app returns to the run list.
+func cancelLiveRun(coord liveRunQuitStopper, resultCh <-chan runner.WorkflowResult, sessionDir, originCwd string) liveTUIResult {
+	if err := abandonLiveRun(coord, resultCh, sessionDir, liveRunQuitCleanupTimeout, os.Stderr); err != nil {
+		fmt.Fprintf(os.Stderr, "agent-runner: cannot mark run %s abandoned: %v\n", filepath.Base(sessionDir), err)
+		return liveTUIResult{exitCode: 1, sessionDir: sessionDir}
+	}
+	return liveTUIResult{exitCode: execRunnerResume("", originCwd), sessionDir: sessionDir}
+}
+
+// abandonLiveRun stops the live run as a confirmed quit does (active
+// supervised agent steps are canceled and no later step starts), then marks
+// it abandoned. A workflow that finished before the cancel took effect keeps
+// its own outcome.
+func abandonLiveRun(coord liveRunQuitStopper, resultCh <-chan runner.WorkflowResult, sessionDir string, timeout time.Duration, stderr io.Writer) error {
+	if result := coord.StopForQuit(timeout); result.TimedOut {
+		_, _ = fmt.Fprintf(stderr, "agent-runner: the active agent step did not shut down within %s and may still be running.\n", timeout)
+	}
+	select {
+	case <-resultCh:
+		return nil
+	default:
+	}
+	return runner.AbandonRun(sessionDir)
 }
 
 func terminalLiveTUIResult(rv *runview.Model, resultCh <-chan runner.WorkflowResult, projectDir, sessionDir string, opts liveTUIOptions) (liveTUIResult, bool) {

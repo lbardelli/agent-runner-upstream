@@ -44,6 +44,9 @@ func (m *Model) View() string {
 	if m.quitConfirming {
 		return m.renderQuitConfirm()
 	}
+	if m.cancelConfirming {
+		return m.renderCancelConfirm()
+	}
 	if m.showSummary {
 		return m.renderSummary()
 	}
@@ -536,28 +539,7 @@ func (m *Model) renderHelpBarWithCwd() string {
 
 func (m *Model) helpBarParts() []string {
 	if m.liveUIVisible() {
-		parts := []string{"↑↓ step", "j/k scroll"}
-		parts = append(parts, m.documentApprovalHelpParts()...)
-		parts = append(parts, "s summary")
-		for _, part := range m.liveUI.HelpParts() {
-			if part == "↑↓ option" {
-				part = "←→ option"
-			}
-			if part == "esc cancel" {
-				continue
-			}
-			parts = append(parts, part)
-		}
-		if len(m.path) > 1 {
-			parts = append(parts, "esc back")
-		} else {
-			parts = append(parts, "esc quit")
-		}
-		if !m.followActive {
-			parts = append(parts, "l follow")
-		}
-		parts = append(parts, "q quit")
-		return parts
+		return m.liveUIHelpBarParts()
 	}
 
 	sel := m.selectedNode()
@@ -610,8 +592,41 @@ func (m *Model) helpBarParts() []string {
 		parts = append(parts, "l follow")
 	}
 
+	if m.canCancelRun() {
+		parts = append(parts, "x cancel run")
+	}
+
 	parts = append(parts, m.viewSwitchHelpPart(), "? legend", "q quit")
 
+	return parts
+}
+
+// liveUIHelpBarParts is the help bar while a live UI step form is visible.
+func (m *Model) liveUIHelpBarParts() []string {
+	parts := []string{"↑↓ step", "j/k scroll"}
+	parts = append(parts, m.documentApprovalHelpParts()...)
+	parts = append(parts, "s summary")
+	for _, part := range m.liveUI.HelpParts() {
+		if part == "↑↓ option" {
+			part = "←→ option"
+		}
+		if part == "esc cancel" {
+			continue
+		}
+		parts = append(parts, part)
+	}
+	if len(m.path) > 1 {
+		parts = append(parts, "esc back")
+	} else {
+		parts = append(parts, "esc quit")
+	}
+	if !m.followActive {
+		parts = append(parts, "l follow")
+	}
+	if m.canCancelRun() && !m.liveUI.HandlesKey("x") {
+		parts = append(parts, "x cancel run")
+	}
+	parts = append(parts, "q quit")
 	return parts
 }
 
@@ -734,19 +749,29 @@ func (m *Model) subWorkflowHeaderChromeLines() int {
 }
 
 func (m *Model) renderQuitConfirm() string {
+	return renderConfirm(m.quitConfirmLines(), "Quit anyway?")
+}
+
+func (m *Model) renderCancelConfirm() string {
+	return renderConfirm(m.cancelConfirmLines(), "Cancel the run?")
+}
+
+// renderConfirm renders a yes/no confirmation screen: the explanation lines,
+// then the question with its [y]es and [n]o choices.
+func renderConfirm(lines []string, question string) string {
 	var b strings.Builder
 	b.WriteString("\n\n")
 	b.WriteString(tuistyle.ScreenMargin)
 	b.WriteString(tuistyle.HeaderStyle.Render("Agent Runner"))
 	b.WriteString("\n\n")
-	for _, line := range m.quitConfirmLines() {
+	for _, line := range lines {
 		b.WriteString(tuistyle.ScreenMargin)
 		b.WriteString(tuistyle.DimStyle.Render(line))
 		b.WriteString("\n")
 	}
 	b.WriteString("\n")
 	b.WriteString(tuistyle.ScreenMargin)
-	b.WriteString(tuistyle.NormalStyle.Render("Quit anyway?  "))
+	b.WriteString(tuistyle.NormalStyle.Render(question + "  "))
 	b.WriteString(tuistyle.SelectedStyle.Render("[y]es"))
 	b.WriteString(tuistyle.NormalStyle.Render("  "))
 	b.WriteString(tuistyle.SelectedStyle.Render("[n]o"))
@@ -767,6 +792,24 @@ func (m *Model) quitConfirmLines() []string {
 	return []string{
 		"The workflow is still running. Quitting will close the TUI; any active",
 		"subprocess is not stopped and keeps running in the background.",
+	}
+}
+
+// cancelConfirmLines explains what confirming cancel does: the run is marked
+// abandoned and can no longer be resumed, and the active step is stopped as a
+// confirmed quit stops it.
+func (m *Model) cancelConfirmLines() []string {
+	if m.activeAgents > 0 {
+		return []string{
+			"The workflow is still running. Canceling will stop the active agent step",
+			"and mark the run abandoned; it cannot be resumed. You return to the run",
+			"list afterwards.",
+		}
+	}
+	return []string{
+		"The workflow is still running. Canceling marks the run abandoned; it",
+		"cannot be resumed. No later step starts, but any active subprocess is not",
+		"stopped and keeps running in the background. You return to the run list.",
 	}
 }
 
@@ -808,6 +851,7 @@ func (m *Model) renderLegend() string {
 	b.WriteString("  ~  estimated API-equivalent cost\n")
 	b.WriteString("  t  follow selected response\n")
 	b.WriteString("  l  jump to active step and resume auto-follow\n")
+	b.WriteString("  x  cancel the run and mark it abandoned\n")
 
 	b.WriteString("\n\n  ")
 	b.WriteString(tuistyle.HelpStyle.Render("press ? or esc to dismiss"))

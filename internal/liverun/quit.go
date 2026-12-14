@@ -34,7 +34,8 @@ type activeAgent struct {
 // It cancels every running supervised agent invocation and waits, up to
 // timeout, for their process groups to be cleaned up. From the moment it is
 // called, the runner goroutine is held before any later step or process
-// launch, and a canceled invocation never returns to the runner. The run's
+// launch, and neither a canceled invocation nor a shell command or script
+// that finishes afterwards returns to the runner. The run's
 // persisted state therefore stays exactly as it was mid-step, so the run is
 // resumable. The caller is expected to exit the process afterwards.
 func (c *Coordinator) StopForQuit(timeout time.Duration) QuitResult {

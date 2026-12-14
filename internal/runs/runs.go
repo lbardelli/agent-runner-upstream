@@ -22,6 +22,7 @@ const (
 	StatusActive    Status = iota // lock file present, PID is alive
 	StatusInactive                // stale lock or state file present without lock
 	StatusCompleted               // no lock and no state file
+	StatusAbandoned               // canceled by the user; never resumes
 )
 
 // RunInfo holds the displayable information for a single workflow run.
@@ -108,6 +109,8 @@ func ListForDir(projectDir string) ([]RunInfo, error) {
 		switch {
 		case lockStatus == runlock.LockActive:
 			info.Status = StatusActive
+		case stateLoaded && state.Abandoned:
+			info.Status = StatusAbandoned
 		case stateLoaded && state.Completed:
 			info.Status = StatusCompleted
 			info.CurrentStep = ""

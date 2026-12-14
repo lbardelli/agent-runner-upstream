@@ -169,4 +169,5 @@ the run lock and writes the closed marker (see
 [Run State and Audit](run-state-and-audit.md#closed-runs)). It is refused, and
 the run is left unchanged, while a live runner holds the lock. Closing an
 already closed run succeeds. A closed run stays readable for inspection, audit,
-and retention.
+and retention. To cancel a run you are watching, press `x` in the live run view
+instead: it stops the run, closes it, and returns to the run list.

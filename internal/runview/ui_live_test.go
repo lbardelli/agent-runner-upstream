@@ -636,6 +636,42 @@ func TestLiveUIRequestQUsesRunViewQuitConfirmation(t *testing.T) {
 	}
 }
 
+func TestLiveUIRequestXUsesRunViewCancelConfirmation(t *testing.T) {
+	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
+	pick := &StepNode{ID: "intro-ui", Type: NodeUI, Status: StatusInProgress, Parent: root}
+	root.Children = []*StepNode{pick}
+	m := newTestModel(&Tree{Root: root}, FromLiveRun)
+	m.altScreen = true
+	m.running = true
+
+	updated, _ := m.Update(&liverun.UIRequestMsg{
+		Request: model.UIStepRequest{
+			StepID:  "intro-ui",
+			Title:   "Intro",
+			Actions: []model.UIAction{{Label: "Continue", Outcome: "continue"}},
+		},
+		Reply: make(chan model.UIStepResult, 1),
+	})
+	m = updated.(*Model)
+
+	view := tuistyle.Sanitize(m.View())
+	if !strings.Contains(view, "x cancel run") {
+		t.Fatalf("live UI help should show x cancel run:\n%s", view)
+	}
+
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+	m = updated.(*Model)
+	if cmd != nil || !strings.Contains(m.View(), "Cancel the run?") {
+		t.Fatal("x should show the cancel confirmation while live UI is active")
+	}
+
+	updated, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	m = updated.(*Model)
+	if cmd == nil || !m.CancelRequested() {
+		t.Fatal("y should confirm cancel while live UI is active")
+	}
+}
+
 func TestLiveUIRequestCtrlCExitsImmediately(t *testing.T) {
 	root := &StepNode{ID: "workflow", Type: NodeRoot, Status: StatusInProgress}
 	pick := &StepNode{ID: "intro-ui", Type: NodeUI, Status: StatusInProgress, Parent: root}

@@ -175,6 +175,62 @@ func TestStopForQuitBlocksLaterProcessLaunches(t *testing.T) {
 	}
 }
 
+// A shell command or script running when the user quits keeps running, but
+// when it finishes its result must never reach the runner: recording it would
+// overwrite the state left at the quit, such as a canceled run's abandoned
+// mark.
+func TestSubprocessFinishingAfterQuitNeverReportsBack(t *testing.T) {
+	body := `echo $$ > step.pid; sleep 0.2; echo done > step.done`
+	launches := map[string]func(runner iexec.ProcessRunner, workdir string){
+		"shell": func(runner iexec.ProcessRunner, workdir string) {
+			_, _ = runner.RunShell(body, false, workdir)
+		},
+		"script": func(runner iexec.ProcessRunner, workdir string) {
+			script := filepath.Join(workdir, "step.sh")
+			if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = runner.RunScript(script, nil, false, workdir)
+		},
+	}
+	for name, launch := range launches {
+		t.Run(name, func(t *testing.T) {
+			coord := NewCoordinator(&mockProgram{}, "")
+			releaseHalt(t, coord)
+			runner := coord.TUIProcessRunner(unusedRunner{})
+			workdir := t.TempDir()
+
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				launch(runner, workdir)
+			}()
+			readPID(t, filepath.Join(workdir, "step.pid"))
+			coord.StopForQuit(time.Second)
+
+			waitDone := func() {
+				deadline := time.Now().Add(2 * time.Second)
+				for {
+					if data, err := os.ReadFile(filepath.Join(workdir, "step.done")); err == nil && len(data) > 0 {
+						return
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("%s step did not keep running to completion after quit", name)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			waitDone()
+			select {
+			case <-returned:
+				t.Fatalf("%s step returned its result after quit", name)
+			case <-time.After(200 * time.Millisecond):
+			}
+		})
+	}
+}
+
 func TestSupervisedAgentReportsActiveAgentCount(t *testing.T) {
 	program := &mockProgram{}
 	coord := NewCoordinator(program, "")

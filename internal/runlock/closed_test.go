@@ -93,3 +93,34 @@ func TestCloseMissingRunIsNotBusy(t *testing.T) {
 		t.Fatalf("Close() error = %v, want a missing-run error", err)
 	}
 }
+
+// A live runner abandoning its own run already holds the lock, so it closes
+// the run under that lock and keeps holding it until it is done.
+func TestCloseHeldWritesMarkerAndKeepsLock(t *testing.T) {
+	dir := t.TempDir()
+	if pid, err := Acquire(dir); err != nil || pid != 0 {
+		t.Fatalf("Acquire: pid=%d err=%v", pid, err)
+	}
+	defer Delete(dir)
+
+	if err := CloseHeld(dir); err != nil {
+		t.Fatalf("CloseHeld() error = %v", err)
+	}
+	if closed, err := IsClosed(dir); err != nil || !closed {
+		t.Fatalf("after CloseHeld: closed=%v err=%v", closed, err)
+	}
+	if _, err := ProveHeld(dir); err != nil {
+		t.Fatalf("CloseHeld released the run lock: %v", err)
+	}
+}
+
+func TestCloseHeldRefusesRunThisProcessDoesNotHold(t *testing.T) {
+	dir := t.TempDir()
+
+	if err := CloseHeld(dir); err == nil {
+		t.Fatal("CloseHeld() error = nil, want a refusal for an unheld lock")
+	}
+	if closed, err := IsClosed(dir); err != nil || closed {
+		t.Fatalf("CloseHeld wrote the marker without the lock: closed=%v err=%v", closed, err)
+	}
+}

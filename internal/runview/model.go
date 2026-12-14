@@ -109,7 +109,9 @@ type Model struct {
 	// blocked or repair-attempt reason survives even after the workflow file
 	// changes.
 	persistedFailureReason string
-	notice                 string // transient message shown below the step list (e.g. spawn error)
+	// abandoned is state.json's Abandoned flag: the user canceled the run.
+	abandoned bool
+	notice    string // transient message shown below the step list (e.g. spawn error)
 
 	resolverCfg     ResolverConfig
 	startTime       time.Time
@@ -123,6 +125,8 @@ type Model struct {
 	pulseStopped     bool   // true when suspension consumed the scheduled pulse tick
 	refreshStopped   bool   // true when suspension consumed the scheduled refresh tick
 	quitConfirming   bool   // quit-confirmation modal is visible
+	cancelConfirming bool   // cancel-run confirmation modal is visible
+	cancelRequested  bool   // user confirmed canceling the live run
 	activeAgents     int    // supervised agent invocations running (live run)
 	liveResult       string // set on ExecDoneMsg ("success"/"failed"/"stopped")
 	followActive     bool   // execution may move selection to the active leaf
@@ -184,6 +188,10 @@ func (m *Model) LaunchDebugProjectDir() string { return m.launchDebugProjectDir 
 // ExitRequested reports whether the user explicitly requested application exit.
 func (m *Model) ExitRequested() bool { return m.exitRequested }
 
+// CancelRequested reports whether the user confirmed canceling the live run:
+// the caller stops it, marks it abandoned and returns to the run list.
+func (m *Model) CancelRequested() bool { return m.cancelRequested }
+
 // SessionDir returns the session directory the Model was constructed for.
 func (m *Model) SessionDir() string { return m.sessionDir }
 
@@ -233,6 +241,7 @@ func New(sessionDir, projectDir string, entered Entered) (*Model, error) {
 		followTail:             entered == FromLiveRun,
 		altScreen:              entered != FromLiveRun,
 		persistedFailureReason: state.FailureReason,
+		abandoned:              state.Abandoned,
 	}
 	m.setSelected(firstRealChild(m.currentContainer()))
 	if entered == FromList || entered == FromInspect {
@@ -708,7 +717,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // handleKeyMsg routes a key to an open overlay, a pending document approval,
 // the visible live form, or the run view itself, in that order.
 func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.quitConfirming || m.showLegend || m.showSummary || m.suspended || !m.altScreen {
+	if m.quitConfirming || m.cancelConfirming || m.showLegend || m.showSummary || m.suspended || !m.altScreen {
 		return m.handleKey(msg)
 	}
 	if mdl, cmd, handled := m.handleDocumentApprovalKey(msg); handled {
@@ -892,6 +901,20 @@ func (m *Model) requestQuit() (tea.Model, tea.Cmd) {
 	return m, emitExit
 }
 
+// canCancelRun reports whether the live run can still be canceled.
+func (m *Model) canCancelRun() bool {
+	return m.entered == FromLiveRun && m.running
+}
+
+// requestCancel handles the `x` action: while a live run is running it opens
+// the cancel-run confirmation modal; otherwise it does nothing.
+func (m *Model) requestCancel() (tea.Model, tea.Cmd) {
+	if m.canCancelRun() {
+		m.cancelConfirming = true
+	}
+	return m, nil
+}
+
 // scrollSummary adjusts the summary scroll offset. The lower bound is applied
 // here; the upper bound depends on rendered row count vs. available height and
 // is clamped at render time (see renderSummary), matching the detail-offset model.
@@ -982,6 +1005,7 @@ func (m *Model) handleExecDoneMsg(msg liverun.ExecDoneMsg) {
 	m.refreshData()
 	m.running = false
 	m.active = false
+	m.cancelConfirming = false
 	m.liveResult = msg.Result
 	if msg.Err != nil {
 		m.notice = msg.Err.Error()
@@ -1097,7 +1121,7 @@ func (m *Model) handlePulseMsg() tea.Cmd {
 func (m *Model) canResumeRun() bool {
 	return m.entered != FromDefinition &&
 		m.sessionDir != "" &&
-		!m.running && !m.active && m.liveResult == "" &&
+		!m.running && !m.active && m.liveResult == "" && !m.abandoned &&
 		m.rootStatus() != StatusSuccess
 }
 
@@ -1216,6 +1240,16 @@ func (m *Model) handleOverlayKey(msg tea.KeyMsg) (tea.Model, tea.Cmd, bool) {
 			m.quitConfirming = false
 		}
 		return m, nil, true
+	case m.cancelConfirming:
+		switch msg.String() {
+		case "y", "Y":
+			m.cancelConfirming = false
+			m.cancelRequested = true
+			return m, tea.Quit, true
+		case "n", "N", "esc":
+			m.cancelConfirming = false
+		}
+		return m, nil, true
 	}
 	return m, nil, false
 }
@@ -1229,6 +1263,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// any copy of the key Bubble Tea read during a release/restore race so
 			// it cannot tear down the supervising runner behind that child.
 			m.quitConfirming = false
+			m.cancelConfirming = false
 			return m, nil
 		}
 		m.exitRequested = true
@@ -1242,6 +1277,8 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q":
 		return m.requestQuit()
+	case "x":
+		return m.requestCancel()
 	case "?":
 		m.showLegend = true
 	case "s":

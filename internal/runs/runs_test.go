@@ -117,6 +117,29 @@ func TestListForDir(t *testing.T) {
 		}
 	})
 
+	t.Run("detects abandoned run from state file", func(t *testing.T) {
+		projectDir := t.TempDir()
+		setupSession(t, projectDir, "deploy-2026-04-11T09-14-00-000000000Z", sessionOpts{
+			stateJSON: &model.RunState{
+				WorkflowName: "deploy",
+				CurrentStep:  model.CurrentStep{StepID: "validate"},
+				Params:       map[string]string{},
+				Abandoned:    true,
+			},
+		})
+
+		infos, err := ListForDir(projectDir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if infos[0].Status != StatusAbandoned {
+			t.Fatalf("expected StatusAbandoned, got %d", infos[0].Status)
+		}
+		if infos[0].CurrentStep != "validate" {
+			t.Fatalf("expected the step the run stopped at, got %q", infos[0].CurrentStep)
+		}
+	})
+
 	t.Run("detects completed run (no lock, no state)", func(t *testing.T) {
 		projectDir := t.TempDir()
 		setupSession(t, projectDir, "deploy-2026-04-11T09-14-00-000000000Z", sessionOpts{})

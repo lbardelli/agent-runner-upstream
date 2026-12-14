@@ -1371,3 +1371,63 @@ func TestStopLiveRunForQuitReportsStoppedAgent(t *testing.T) {
 		})
 	}
 }
+
+func TestAbandonLiveRunStopsAndMarksRunUnlessItFinished(t *testing.T) {
+	cases := []struct {
+		name          string
+		finished      bool
+		stop          liverun.QuitResult
+		wantAbandoned bool
+		wantStderr    string
+	}{
+		{name: "running", stop: liverun.QuitResult{Canceled: 1}, wantAbandoned: true},
+		{
+			name:          "agent outlived the stop",
+			stop:          liverun.QuitResult{Canceled: 1, TimedOut: true},
+			wantAbandoned: true,
+			wantStderr:    "agent-runner: the active agent step did not shut down within 2s and may still be running.\n",
+		},
+		{name: "finished first", finished: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sessionDir := t.TempDir()
+			state := model.RunState{WorkflowName: "work", CurrentStep: model.CurrentStep{Nested: &model.NestedStepState{StepID: "build"}}}
+			if err := stateio.WriteState(&state, sessionDir); err != nil {
+				t.Fatal(err)
+			}
+			if pid, err := runlock.Acquire(sessionDir); err != nil || pid != 0 {
+				t.Fatalf("Acquire: pid=%d err=%v", pid, err)
+			}
+			t.Cleanup(func() { runlock.Delete(sessionDir) })
+			resultCh := make(chan runner.WorkflowResult, 1)
+			if tc.finished {
+				resultCh <- runner.ResultSuccess
+			}
+			stopper := &fakeQuitStopper{result: tc.stop}
+			var stderr bytes.Buffer
+
+			if err := abandonLiveRun(stopper, resultCh, sessionDir, 2*time.Second, &stderr); err != nil {
+				t.Fatalf("abandonLiveRun() error = %v", err)
+			}
+
+			if stopper.calls != 1 {
+				t.Fatalf("StopForQuit calls = %d, want 1", stopper.calls)
+			}
+			got, err := stateio.ReadState(filepath.Join(sessionDir, "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed, err := runlock.IsClosed(sessionDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Abandoned != tc.wantAbandoned || closed != tc.wantAbandoned {
+				t.Fatalf("abandoned=%v closed=%v, want both %v", got.Abandoned, closed, tc.wantAbandoned)
+			}
+			if diff := cmp.Diff(tc.wantStderr, stderr.String()); diff != "" {
+				t.Fatalf("stderr mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

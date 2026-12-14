@@ -21,7 +21,7 @@ Important files:
 
 | File | Purpose |
 | --- | --- |
-| `state.json` | Resume state, exact workflow file, workflow hash, current step, session IDs, params, captures, nested progress, and completion flag. |
+| `state.json` | Resume state, exact workflow file, workflow hash, current step, session IDs, params, captures, nested progress, and completion and abandoned flags. |
 | `audit.log` | JSONL event log for the run. |
 | `run-metrics.json` | Versioned per-execution metrics, execution sessions, and run totals. |
 | `output/` | Per-step and per-agent-call output files used by the live run view and workflows. |
@@ -39,8 +39,14 @@ finalized, still opens its read-only inspection view, as described in the
 for reference. Status, inspection, audit, and retention treat a closed run like
 any other run.
 
-`agent-runner close <run-id>` is the supported way to close a run. A tool that
-cannot run the command may create the marker directly:
+Pressing `x` in the live run view, and confirming, cancels the run you are
+watching. Agent Runner stops it as a confirmed quit does, then closes it under
+its own lock, sets `abandoned: true` in `state.json`, appends a top-level
+`run_end` with `outcome: "abandoned"` to `audit.log`, and returns to the run
+list, where the run is shown as abandoned.
+
+`agent-runner close <run-id>` is the supported way to close a run that is not
+running. A tool that cannot run the command may create the marker directly:
 
 1. Take an exclusive `flock` on `<run dir>/lock` (create the file if needed).
    After locking, confirm the path still refers to the file you locked;
@@ -63,7 +69,7 @@ Audit events include:
 | Event | Meaning |
 | --- | --- |
 | `run_start` | A workflow run started. |
-| `run_end` | A workflow run ended. |
+| `run_end` | A workflow run ended. Its `outcome` is `success`, `failed`, `stopped`, or `abandoned` (canceled from the live run view). |
 | `step_start` | A step started. |
 | `step_end` | A step ended. |
 | `iteration_start` | A loop iteration started. |
